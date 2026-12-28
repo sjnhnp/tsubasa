@@ -35,7 +35,10 @@ import (
 )
 
 // from is where the releases are, those of a program under the name of what it is of.
-var from = "https://github.com/AFK-in-RL/"
+// Pointed at this fork; note that built-in -update also requires matching Ed25519
+// signatures against author (generate your own with tools/release/sign -new and
+// set UPDATE_SIGNING_KEY in GitHub Actions secrets).
+var from = "https://github.com/sjnhnp/"
 
 // author is the public half of the key that releases are signed with, in base64.
 var author = "7tXwC482GPdghpxmsA3+QikhSb1YNlTJG3cONZZF/pc="

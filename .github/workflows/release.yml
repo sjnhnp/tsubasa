@@ -1,0 +1,347 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (leave blank to auto-increment, e.g. 313.06)"
+        required: false
+        type: string
+        default: ""
+      linux_amd64:
+        description: "Linux amd64"
+        required: false
+        type: boolean
+        default: true
+      linux_arm64:
+        description: "Linux arm64"
+        required: false
+        type: boolean
+        default: false
+      freebsd:
+        description: "FreeBSD (amd64 + arm64)"
+        required: false
+        type: boolean
+        default: false
+      darwin_arm64:
+        description: "macOS arm64"
+        required: false
+        type: boolean
+        default: false
+      windows_amd64:
+        description: "Windows amd64 (with wintun.dll)"
+        required: false
+        type: boolean
+        default: false
+      cleanup_artifacts:
+        description: "Delete existing Actions artifacts after publishing"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TOOLS_TAG: build-tools
+  WINTUN_VERSION: "0.14.1"
+  WINTUN_ZIP_SHA256: "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      any_unix: ${{ steps.flags.outputs.any_unix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check selected targets
+        id: flags
+        env:
+          LNX64: ${{ inputs.linux_amd64 }}
+          LNXARM: ${{ inputs.linux_arm64 }}
+          FBSD: ${{ inputs.freebsd }}
+          MAC: ${{ inputs.darwin_arm64 }}
+          WIN: ${{ inputs.windows_amd64 }}
+        run: |
+          any_unix=false
+          if [ "$LNX64" = "true" ] || [ "$LNXARM" = "true" ] || [ "$FBSD" = "true" ] || [ "$MAC" = "true" ]; then
+            any_unix=true
+          fi
+          if [ "$any_unix" != "true" ] && [ "$WIN" != "true" ]; then
+            echo "::error::No platform target selected."
+            exit 1
+          fi
+          echo "any_unix=$any_unix" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve version (auto-increment when blank)
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          raw="${INPUT_VERSION#"${INPUT_VERSION%%[![:space:]]*}"}"
+          raw="${raw%"${raw##*[![:space:]]}"}"
+          raw="${raw#v}"
+
+          if [ -n "$raw" ]; then
+            version="$raw"
+          else
+            candidates=$(
+              {
+                gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' 2>/dev/null || true
+                git tag -l
+              } | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+$' | sort -u || true
+            )
+
+            best_maj=-1
+            best_min=-1
+            while IFS= read -r v; do
+              [ -z "$v" ] && continue
+              maj=$((10#${v%%.*}))
+              min=$((10#${v#*.}))
+              if [ "$maj" -gt "$best_maj" ] || { [ "$maj" -eq "$best_maj" ] && [ "$min" -gt "$best_min" ]; }; then
+                best_maj=$maj
+                best_min=$min
+              fi
+            done <<< "$candidates"
+
+            if [ "$best_maj" -ge 0 ]; then
+              next_min=$((best_min + 1))
+              version=$(printf "%d.%02d" "$best_maj" "$next_min")
+            else
+              # Fallback to version/version.go generation (e.g. "313-dev" -> 313.06).
+              gen=$(grep -oE 'var Version = "[0-9]+' version/version.go | grep -oE '[0-9]+' | head -n 1 || echo "313")
+              version="${gen}.06"
+            fi
+          fi
+
+          tag="v${version}"
+          echo "Resolved release version: $version (tag: $tag)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure build-tools release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TOOLS_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TOOLS_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "CI Build Tools" \
+              --notes "Persistent fixed tools used by the release workflow instead of Actions cache." \
+              --prerelease \
+              --latest=false
+          fi
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::warning::Release $TAG already exists; assets will be updated with --clobber."
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "tsubasa ${VERSION}" \
+            --notes "$(printf 'tsubasa `%s`\n- commit: `%s`\n\nInstall/upgrade on Linux:\n```sh\ncurl -fsSL https://raw.githubusercontent.com/%s/main/deploy/install.sh | sudo sh\n```\nAssets are uploaded directly without Actions artifacts.' "$VERSION" "${GITHUB_SHA:0:12}" "$GITHUB_REPOSITORY")" \
+            --draft
+
+  cross_unix:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.any_unix == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build selected Unix archives
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          LNX64: ${{ inputs.linux_amd64 }}
+          LNXARM: ${{ inputs.linux_arm64 }}
+          FBSD: ${{ inputs.freebsd }}
+          MAC: ${{ inputs.darwin_arm64 }}
+        run: |
+          set -euo pipefail
+          targets=()
+          [ "$LNX64" = "true" ] && targets+=("linux/amd64")
+          [ "$LNXARM" = "true" ] && targets+=("linux/arm64")
+          [ "$FBSD" = "true" ] && targets+=("freebsd/amd64" "freebsd/arm64")
+          [ "$MAC" = "true" ] && targets+=("darwin/arm64")
+          bash deploy/build-release.sh "$VERSION" "${targets[@]}"
+
+      - name: Upload directly to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release upload "$TAG" dist/tsubasa-"${VERSION}"-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+
+  windows_amd64:
+    needs: prepare
+    if: ${{ inputs.windows_amd64 }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Fetch wintun from build-tools release (or populate it)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "wintun-$env:WINTUN_VERSION.zip"
+          $dst = Join-Path $env:RUNNER_TEMP $zip
+          $ok = $false
+          try {
+            gh release download $env:TOOLS_TAG --repo $env:GITHUB_REPOSITORY --pattern $zip --output $dst --clobber
+            if ((Get-FileHash $dst -Algorithm SHA256).Hash.ToLower() -eq $env:WINTUN_ZIP_SHA256) {
+              $ok = $true
+              Write-Host "Loaded $zip from $env:TOOLS_TAG release."
+            }
+          } catch {
+            Write-Host "$zip not found in $env:TOOLS_TAG release; downloading from wintun.net."
+          }
+          if (-not $ok) {
+            curl.exe -sSf -o $dst "https://www.wintun.net/builds/$zip"
+            $hash = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $env:WINTUN_ZIP_SHA256) {
+              throw "wintun checksum mismatch: $hash"
+            }
+            gh release upload $env:TOOLS_TAG $dst --repo $GITHUB_REPOSITORY --clobber
+            Write-Host "Stored $zip in $env:TOOLS_TAG release."
+          }
+          $extract = Join-Path $env:RUNNER_TEMP "wintun-extract"
+          Expand-Archive -Path $dst -DestinationPath $extract -Force
+          "WINTUN_DIR=$(Join-Path $extract 'wintun')" >> $env:GITHUB_ENV
+
+      - name: Package Windows release archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          bash deploy/build-release.sh "$VERSION" windows/amd64
+
+      - name: Upload directly to release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release upload $env:TAG "dist/tsubasa-$env:VERSION-windows-amd64.zip" --repo $env:GITHUB_REPOSITORY --clobber
+
+  finalize:
+    needs: [prepare, cross_unix, windows_amd64]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify build results
+        env:
+          R_UNIX: ${{ needs.cross_unix.result }}
+          R_WIN: ${{ needs.windows_amd64.result }}
+        run: |
+          set -euo pipefail
+          ok=0
+          fail=0
+          for r in "$R_UNIX" "$R_WIN"; do
+            if [ "$r" = "success" ]; then ok=$((ok + 1)); fi
+            if [ "$r" = "failure" ]; then fail=$((fail + 1)); fi
+          done
+          echo "Jobs: success=$ok failure=$fail (unix=$R_UNIX win=$R_WIN)"
+          if [ "$ok" -eq 0 ]; then
+            echo "::error::No platform build succeeded; leaving release as draft."
+            exit 1
+          fi
+          if [ "$fail" -gt 0 ]; then
+            echo "::warning::Some platform builds failed; publishing succeeded assets."
+          fi
+
+      - name: Generate and upload unified SHA256SUMS (and optional signature)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p sums
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sums \
+            --pattern '*.zip' --pattern '*.tar.gz' --clobber
+          shopt -s nullglob
+          files=(sums/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No release archives found on $TAG."
+            exit 1
+          fi
+          sumfile="sums/SHA256SUMS-${VERSION}"
+          (cd sums && sha256sum -- *.zip *.tar.gz > "SHA256SUMS-${VERSION}")
+          cat "$sumfile"
+          upload=("$sumfile")
+          if [ -n "$UPDATE_SIGNING_KEY" ]; then
+            keyfile="$RUNNER_TEMP/release.key"
+            printf '%s\n' "$UPDATE_SIGNING_KEY" > "$keyfile"
+            chmod 600 "$keyfile"
+            go run ./tools/release/sign -key "$keyfile" "$sumfile"
+            rm -f "$keyfile"
+            upload+=("${sumfile}.sig")
+          fi
+          gh release upload "$TAG" "${upload[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+      - name: Delete existing Actions artifacts
+        if: ${{ inputs.cleanup_artifacts }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" --jq '.artifacts[].id' 2>/dev/null || true)
+          count=0
+          while IFS= read -r id; do
+            [ -z "$id" ] && continue
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null 2>&1 || true
+            count=$((count + 1))
+          done <<< "$ids"
+          echo "Deleted $count Actions artifact(s)."
