@@ -48,7 +48,24 @@
 | `T-REL-01` | P2 | `relay/relay.go`, `batch_linux.go`, `multiwire.go`, `carry.go`, `undertcp.go`, `streams.go`, `hold.go`, `cmd/tsubasa-tun/control.go` | 多处 | `closeSession`/`adopt` 停 `ss.rbTimer` 并清理 `ss.paths` 的 `s.hints`；`farewell` 判 nil；`dialFirst` 错误关 `wc`；`dialServer` 仅在 `auto` 翻转 `overTCP`；`b.oob` 用 `slices.Grow`+`clear`；`multiWire` 增加 `pw.stop` 防退休路径阻塞；`carry.go` 丢包计入 `shed` 并改 `RWMutex`；`openUnderTCP` 失败恢复 `MaxWire`；`c.learned` 按 server 合并；`sendStreamBatch` `defer clear`；`hold.go` 负值保护；`control.go` `os.Chmod(path, 0600)`。 | 极小的局部修复，逐项对比上游是否已合入。 |
 | `T-TUN-01` | P2 | `tun/tun_windows.go` | `Device.Read`, `Write`, `Close` | 拆分 `rmu`/`wmu` 读写双环锁；移除 `RtlMoveMemory` syscall 改用 `copy` + `unsafe.Slice`。 | 上游若未优化 Wintun，保留。 |
 | `T-MISC-01` | P2 | `internal/dht/dht.go`, `internal/update/update.go`, `subscribe/subscribe.go` | `look`, `open`/`unpack`, `tryBase64` | `dht.look` 限制 `all` 最大 512 项（保留在途未回包项）；`update.open` 重定向限 `https`，`unpack` 补 `defer z.Close()`；`tryBase64` 改单趟 `strings.Builder` 去空白。 | 小改动，易 rebase。 |
-| `T-OPS-01` | Ops | `.github/workflows/release.yml`, `deploy/install.sh`, `internal/update/update.go` | `release`, `install.sh`, `from` | 新增服务端一键发布工作流（版本自动递增、各系统勾选、`build-tools` 放 `wintun` 零 cache、直接发布不留附件、支持可选 `UPDATE_SIGNING_KEY` 自动签名）；新增 `deploy/install.sh` 从 `sjnhnp/tsubasa/releases/latest` 校验安装并无感 `systemctl reload`；`update.from` 改指 `https://github.com/sjnhnp/`（内置 `-update` 需配合自有签名私钥与 `author` 公钥）。 | fork 专属配置，合并上游时保留 `sjnhnp/` 指向。 |
+| `T-OPS-01` | Ops | `.github/workflows/release.yml`, `deploy/install.sh`, `internal/update/update.go` | `release`, `install.sh`, `from`, `author` | 新增服务端一键发布工作流（版本自动递增、各系统勾选、`build-tools` 放 `wintun` 零 cache、直接发布不留附件、支持 `UPDATE_SIGNING_KEY` 自动签名，发布说明含一键命令）；新增 `deploy/install.sh` 从 `sjnhnp/tsubasa/releases/latest` 校验安装并无感 `systemctl reload`；`update.from` 改指 `https://github.com/sjnhnp/`，`update.author` 已替换为本 fork 自有 Ed25519 公钥（`HKNk6SwX0vML9DSp74X02C5ruMA4mEfsI7WSUrxrSbU=`）。 | fork 专属配置，合并上游时保留 `sjnhnp/` 指向与自有 `author` 公钥。 |
+
+---
+
+## VPS 一键安装 / 无感升级与自有签名
+
+```sh
+# 升级现有 VPS（自动无感 reload）
+curl -fsSL https://raw.githubusercontent.com/sjnhnp/tsubasa/main/deploy/install.sh | sudo sh
+
+# 全新 VPS（顺便安装 systemd unit 和 tun.env 模板）
+curl -fsSL https://raw.githubusercontent.com/sjnhnp/tsubasa/main/deploy/install.sh | sudo sh -s -- --install-service
+
+# 顺便装齐 tsubasa-server / client / middle（加 --all），或指定版本（--version 313.06）
+curl -fsSL https://raw.githubusercontent.com/sjnhnp/tsubasa/main/deploy/install.sh | sudo sh -s -- --all --version 313.06
+```
+
+- **内置 `-update` 签名**：`internal/update/update.go` 的 `author` 已设为本 fork 自有 Ed25519 公钥（私钥位于维护者本机 `~/.tsubasa/release.key`，不入库）。在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中新增 Secret `UPDATE_SIGNING_KEY`（值为私钥文件里的单行 base64），之后每次跑 `release` 工作流会自动签出 `SHA256SUMS-<version>.sig`。
 
 ---
 

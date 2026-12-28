@@ -41,7 +41,9 @@ import (
 var from = "https://github.com/sjnhnp/"
 
 // author is the public half of the key that releases are signed with, in base64.
-var author = "7tXwC482GPdghpxmsA3+QikhSb1YNlTJG3cONZZF/pc="
+// Replaced with this fork's own Ed25519 public key (private key stored outside
+// the repo and configured as GitHub Actions secret UPDATE_SIGNING_KEY).
+var author = "HKNk6SwX0vML9DSp74X02C5ruMA4mEfsI7WSUrxrSbU="
 
 const (
 	mostOfList    = 64 << 10

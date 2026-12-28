@@ -158,11 +158,31 @@ jobs:
             echo "::warning::Release $TAG already exists; assets will be updated with --clobber."
             exit 0
           fi
+          notes=$(cat <<EOF
+          tsubasa \`${VERSION}\`
+          - commit: \`${GITHUB_SHA:0:12}\`
+
+          ### VPS 一键安装 / 无感热重载升级
+
+          \`\`\`sh
+          # 升级现有 VPS（自动无感 reload）
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/deploy/install.sh | sudo sh
+
+          # 全新 VPS（顺便安装 systemd unit 和 tun.env 模板）
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/deploy/install.sh | sudo sh -s -- --install-service
+
+          # 顺便装齐 tsubasa-server / client / middle（加 --all），或指定版本（--version ${VERSION}）
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/deploy/install.sh | sudo sh -s -- --all --version ${VERSION}
+          \`\`\`
+
+          Assets are uploaded directly without Actions artifacts.
+          EOF
+          )
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "tsubasa ${VERSION}" \
-            --notes "$(printf 'tsubasa `%s`\n- commit: `%s`\n\nInstall/upgrade on Linux:\n```sh\ncurl -fsSL https://raw.githubusercontent.com/%s/main/deploy/install.sh | sudo sh\n```\nAssets are uploaded directly without Actions artifacts.' "$VERSION" "${GITHUB_SHA:0:12}" "$GITHUB_REPOSITORY")" \
+            --notes "$notes" \
             --draft
 
   cross_unix:
