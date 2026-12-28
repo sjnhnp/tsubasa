@@ -44,8 +44,11 @@ const maxMTU = 65535
 // udpRelayIdle tears down a spliced UDP flow that has been silent this long. UDP
 // never signals EOF, so without this every direct UDP flow (DNS, QUIC) would leak
 // its two copy goroutines, gVisor endpoint and bound socket forever. Live flows
-// (QUIC keepalives etc.) reset the timer on each packet.
+// (QUIC keepalives etc.) refresh the last-activity timestamp on each packet.
 const udpRelayIdle = 60 * time.Second
+
+// maxUDPFlows caps concurrent forwarded UDP flows (matching TCP forwarder limit).
+const maxUDPFlows = 2048
 
 // Dialer opens the real outbound connection for a terminated direct flow. The
 // production dialer pins the socket to the physical NIC so it bypasses the TUN;
@@ -89,6 +92,7 @@ type Engine struct {
 	anyOwn atomic.Bool
 
 	cTCP, cUDP, cDialFail atomic.Uint64
+	udpLive               atomic.Int64
 }
 
 // New builds the engine. mtu is the TUN MTU; dialer opens NIC-bound outbound
@@ -284,14 +288,22 @@ func (e *Engine) onTCP(r *tcp.ForwarderRequest) {
 }
 
 func (e *Engine) onUDP(r *udp.ForwarderRequest) bool {
+	if e.udpLive.Add(1) > maxUDPFlows {
+		e.udpLive.Add(-1)
+		return false
+	}
 	id := r.ID()
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
 	if terr != nil {
+		e.udpLive.Add(-1)
 		return false
 	}
 	ep.SocketOptions().SetReceiveBufferSize(ferry.Room/4, true) // of this program's own memory, on a phone too
-	go e.relay("udp", overUDP(&wq, ep), id)
+	go func() {
+		defer e.udpLive.Add(-1)
+		e.relay("udp", overUDP(&wq, ep), id)
+	}()
 	return true
 }
 
@@ -337,12 +349,37 @@ func (e *Engine) relay(network string, app net.Conn, id stack.TransportEndpointI
 // UDP never says that it is done. It closes both then, which ends the opposite direction.
 func copyIdle(dst, src net.Conn, idle time.Duration) {
 	defer dst.Close()
-	quiet := time.AfterFunc(idle, func() { _ = src.Close() })
-	defer quiet.Stop()
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	var mu sync.Mutex
+	var quiet *time.Timer
+	stopped := false
+	var check func()
+	check = func() {
+		left := idle - time.Since(time.Unix(0, last.Load()))
+		if left <= 0 {
+			_ = src.Close()
+			return
+		}
+		mu.Lock()
+		if !stopped {
+			quiet.Reset(left)
+		}
+		mu.Unlock()
+	}
+	mu.Lock()
+	quiet = time.AfterFunc(idle, check)
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		stopped = true
+		quiet.Stop()
+		mu.Unlock()
+	}()
 	for {
 		var werr error
 		err := ferry.Datagram(src, func(p []byte) {
-			quiet.Reset(idle)
+			last.Store(time.Now().UnixNano())
 			_, werr = dst.Write(p)
 		})
 		if err != nil || werr != nil {

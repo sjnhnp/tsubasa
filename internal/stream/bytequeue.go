@@ -78,19 +78,26 @@ func (q *byteQueue) discard(n int) {
 		n = q.n
 	}
 	q.n -= n
+	orig := q.chunks
+	i := 0
 	for n > 0 {
-		c := q.chunks[0]
+		c := orig[i]
 		left := len(*c) - q.head
 		if n < left {
 			q.head += n
-			return
+			break
 		}
 		n -= left
 		q.head = 0
 		*c = (*c)[:0]
 		chunkPool.Put(c)
-		q.chunks[0] = nil
-		q.chunks = q.chunks[1:]
+		orig[i] = nil
+		i++
+	}
+	if i == len(orig) {
+		q.chunks = orig[:0]
+	} else if i > 0 {
+		q.chunks = orig[i:]
 	}
 	if q.n == 0 && len(q.chunks) > 0 && q.head == len(*q.chunks[0]) {
 		q.reset()

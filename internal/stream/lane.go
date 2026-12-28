@@ -210,7 +210,9 @@ func (l *lane) look(c *Conn, p *cc.Estimator) {
 			c.delivered += v.Delivered - l.pv.Delivered
 			c.ptoCount = 0
 		}
-		l.loss.uneven.fates(v.OwnFated-l.pv.OwnFated, v.OwnLost-l.pv.OwnLost)
+		if dn, dl := v.OwnFated-l.pv.OwnFated, v.OwnLost-l.pv.OwnLost; dn > 0 {
+			l.loss.uneven.fates(dn, min(max(dl, 0), dn))
+		}
 	} else {
 		// Another path, or this one's flow exchanged for another. Its counts
 		// begin where they are, and what it has counted before stands in for
@@ -254,6 +256,9 @@ func (c *Conn) laneGone(l *lane) {
 			c.stripePackets += uint64(len(s.members))
 		}
 		s.fly, s.repFly = c.flying(s.members), c.flying(s.reps)
+		if s.brief {
+			c.briefStale = true
+		}
 		c.touch(s)
 	}
 }

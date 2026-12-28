@@ -79,7 +79,7 @@ func (m *Map) settle() {
 	}
 	counts := func(w word, rank uint32) bool { // on a node that came as the rank-th
 		s, ok := signers[w.cert.By]
-		return ok && s.rank < min(rank, w.cert.Rank)
+		return ok && rank > 0 && s.rank < min(rank, w.cert.Rank)
 	}
 	for more := true; more; {
 		for _, w := range all { // by rank, so that whoever may say something of a node is settled before it
@@ -117,6 +117,7 @@ func (m *Map) settle() {
 				c := first.cert
 				c.Can &= i.cert.Can &^ Invited
 				c.Only = i.cert.Only
+				c.Behind = nil
 				stand(of(first), first, c)
 				more = true // for those it has signed for
 				break
@@ -213,6 +214,12 @@ func (m *Map) signs(c *Cert, as *Owner, now time.Time) (ed25519.PrivateKey, erro
 		}
 	} else {
 		for _, n := range m.nodes {
+			if n.cert.Rank == math.MaxUint32 {
+				if n.in {
+					return nil, errors.New("mesh: node rank space is exhausted")
+				}
+				continue
+			}
 			c.Rank = max(c.Rank, n.cert.Rank+1)
 		}
 	}

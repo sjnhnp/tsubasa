@@ -606,9 +606,21 @@ func handshakeSegments(wc wireConn, cfg Config, path *crypto.PathJoin, within ti
 // lookSegment takes a segment that is no data packet of a session here: part
 // of a hello, perhaps, or something from a stranger.
 func (s *Server) lookSegment(ctx context.Context, pkt []byte, addr *net.UDPAddr, f *faketcpServerConn) {
-	o := s.segLook.Offer(f.came(), pkt)
+	start := time.Now()
+	only := -1
+	if !s.keys.gate.open(start) {
+		was, _, known := s.hinted(addr.AddrPort())
+		if !known || was.as != looking {
+			return
+		}
+		only = was.key.at
+	}
+	o := s.segLook.OfferFor(f.came(), pkt, only)
 	switch o.Verdict {
 	case mimic.SegNotOurs:
+		if only < 0 {
+			s.keys.gate.spent(time.Since(start), time.Now())
+		}
 		if n, due := s.keys.failed.count(time.Now()); due {
 			s.cfg.logf("%d connection(s) under TCP headers were not clients' of this build, the latest from %v", n, addr)
 		}

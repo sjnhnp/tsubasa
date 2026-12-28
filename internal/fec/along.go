@@ -92,10 +92,12 @@ func addSymbol(dst, p []byte, c byte) {
 func combine(dst []byte, src [][]byte, coeffs []byte) {
 	var lens []int
 	if best != nil && best.group > 0 {
-		var rest bool
-		lens, rest = lengths(src, len(dst))
+		seen, nLens, rest := lengths4(src, len(dst))
+		lens = seen[:nLens]
+		var dst1, coef1 [1][]byte
+		dst1[0], coef1[0] = dst, coeffs
 		for _, l := range lens {
-			sumBy([][]byte{dst}, src, [][]byte{coeffs}, wide(l+symLenHdr), l)
+			sumBy(dst1[:], src, coef1[:], wide(l+symLenHdr), l)
 		}
 		if !rest {
 			return

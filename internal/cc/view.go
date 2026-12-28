@@ -79,7 +79,7 @@ func (e *Estimator) View() View {
 	}
 	return View{
 		SRTT: e.srtt, RTTVar: e.rttvar, LastRTT: e.lastRTT, MinRTT: least, Queue: e.queue, Stood: r.qLast,
-		Out: e.out, OutLeast: near, OutKnown: e.outOK, First: r.initCwnd, OwnLoss: (e.own.sent - e.own.recv + 1) / (e.own.sent + 2),
+		Out: e.out, OutLeast: near, OutKnown: e.outOK, First: r.initCwnd, OwnLoss: min(max((e.own.sent-e.own.recv+1)/(e.own.sent+2), 0), 1),
 		InFlight: int(e.sum - e.ackSum), Since: since, Heard: e.heard, Window: r.cwnd(), Pacing: r.pacingRate(e.srtt),
 		Bandwidth: r.bw.get(), BDP: r.bdp(), MSS: r.mss, ProbeRTT: r.mode == bbrProbeRTT,
 		Delivered: e.last.Bytes, At: e.last.RecvAt, Fated: e.fated, Lost: e.lost, OwnFated: e.ownFated, OwnLost: e.ownLost,

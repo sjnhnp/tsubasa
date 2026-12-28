@@ -91,6 +91,7 @@ type Estimator struct {
 	// The counter of the first send the far end answers that no report has passed
 	// (0: none), and of the last. A session's paths share the counters.
 	oldest, newest uint64
+	sentPkts       uint64 // packets entered via OnSend on this path
 	// first: no report has come yet. The first is counted from nothing --
 	// a path's packets are numbered from its first -- where one after an
 	// outage or another flow only begins a count.
@@ -232,8 +233,9 @@ const (
 // sendRing is how many sends are remembered whatever becomes of them: at 1200 bytes a
 // packet, a third of a second at 500 Mbit/s. There is room for sendLeast at first.
 const (
-	sendRing  = 1 << 14
-	sendLeast = 1 << 6
+	sendRing    = 1 << 14
+	maxSendRing = 1 << 20
+	sendLeast   = 1 << 6
 )
 
 // New returns an Estimator with 10-second min/max windows.
@@ -357,10 +359,17 @@ func (e *Estimator) OnSend(ctr uint64, bytes int, now time.Time, kind Kind, asks
 			e.oldest = ctr
 		}
 	}
+	e.sentPkts++
 	e.newest = max(e.newest, ctr)
 	si := &e.sent[ctr&uint64(len(e.sent)-1)]
-	for si.kind != unsent && (len(e.sent) < sendRing && (!e.haveLast || si.ctr >= e.last.Ctr) ||
-		si.sum > e.ackSum && int(e.sum-e.ackSum) <= 2*r.cwnd()) {
+	maxRing := int(min(max(int64(sendRing), 4*int64(r.cwnd())/int64(max(r.mss, 1))), maxSendRing))
+	var inFlightPkts uint64
+	if e.sentPkts > e.last.Number {
+		inFlightPkts = e.sentPkts - e.last.Number
+	}
+	for si.kind != unsent && len(e.sent) < maxRing && 2*inFlightPkts >= uint64(len(e.sent)) &&
+		(len(e.sent) < sendRing && (!e.haveLast || si.ctr >= e.last.Ctr) ||
+			si.sum > e.ackSum && int(e.sum-e.ackSum) <= 2*r.cwnd()) {
 		e.lengthen()
 		si = &e.sent[ctr&uint64(len(e.sent)-1)]
 	}
@@ -542,7 +551,7 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 			e.lossCounted += float64(sent)
 			e.lossRecv += float64(a.Packets - e.last.Packets)
 			sample.Vanished, sample.Suspect = e.vanished, e.lengths.suspect
-			got := own * float64(a.Packets-e.last.Packets) / float64(max(sent, 1))
+			got := min(own*float64(a.Packets-e.last.Packets)/float64(max(sent, 1)), own)
 			e.own.sent += own
 			e.own.recv += got
 			e.ownFated += own
@@ -609,7 +618,8 @@ func (e *Estimator) span(a Ack) (own float64, tooLong uint64) {
 		phase, cycle uint8
 		bytes        float64
 	}
-	kinds := make([]kind, 0, 8) // on the stack
+	var kindBuf [8]kind
+	kinds := kindBuf[:0]
 	if ring := uint64(len(e.sent)); sent > ring {
 		from = to - ring
 	}
@@ -809,7 +819,7 @@ func (e *Estimator) Reset() {
 	e.own.sent, e.own.recv = 0, 0
 	e.since = [Marks]struct{ sent, recv float64 }{}
 	// What had come by then goes on being counted by the far end, and is no part of the first rate.
-	e.last, e.lastSentAt, e.ackSum, e.limitedUntil, e.late, e.retag, e.oldest = Ack{Bytes: e.last.Bytes}, 0, e.sum, 0, 0, true, 0
+	e.last, e.lastSentAt, e.ackSum, e.limitedUntil, e.late, e.retag, e.oldest, e.sentPkts = Ack{Bytes: e.last.Bytes}, 0, e.sum, 0, 0, true, 0, 0
 	e.rate = NewRate(e.rate.mss)
 	e.mu.Unlock()
 }

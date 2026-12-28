@@ -430,6 +430,9 @@ func (h *Held) Read(from *gob.Decoder) error {
 // returns the rest.
 func (h *Held) Listened(socks []net.Conn) []net.Conn {
 	n := len(socks) - h.Listens
+	if n < 0 {
+		n = 0
+	}
 	listened.Lock()
 	defer listened.Unlock()
 	listened.at = map[string][]*net.UDPConn{}

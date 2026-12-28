@@ -66,6 +66,7 @@ type Offered struct {
 // how long it remembers a flight, and how soon it sends an answer again.
 const (
 	acceptorMaxFlights = 1024
+	acceptorMaxPerIP   = 16
 	acceptorMaxHeld    = 8
 	acceptorRemember   = 10 * time.Second
 	acceptorResendGap  = 100 * time.Millisecond
@@ -83,6 +84,7 @@ type flightState struct {
 	amp       amplification
 	answer    [][]byte // once answered
 	sentAt    time.Time
+	answering bool
 	notOurs   bool
 	refused   bool // under a password that is not answered
 	key       int  // which, when refused
@@ -144,14 +146,14 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte, only int) Offered {
 	key.n = uint8(copy(key.dcid[:], h.DCID))
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	f := a.flights[key]
 	if f != nil && now.Sub(f.born) > acceptorRemember {
 		delete(a.flights, key)
 		f = nil
 	}
 	if f == nil {
-		if !a.roomLocked(now) {
+		if !a.roomLocked(now, from.Addr()) {
+			a.mu.Unlock()
 			return Offered{Verdict: FlightWait}
 		}
 		f = &flightState{born: now}
@@ -161,18 +163,26 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte, only int) Offered {
 	f.amp.receive(len(d))
 	switch {
 	case f.refused:
-		return Offered{Verdict: FlightRefused, Key: f.key}
+		k := f.key
+		a.mu.Unlock()
+		return Offered{Verdict: FlightRefused, Key: k}
 	case f.notOurs:
+		a.mu.Unlock()
 		return Offered{Verdict: FlightNotOurs, Held: [][]byte{d}}
 	case f.answer != nil:
 		if now.Sub(f.sentAt) < acceptorResendGap {
+			a.mu.Unlock()
 			return Offered{Verdict: FlightRepeat}
 		}
 		out := f.within(f.answer)
 		if len(out) > 0 {
 			f.sentAt = now
 		}
+		a.mu.Unlock()
 		return Offered{Verdict: FlightRepeat, Out: out}
+	case f.answering:
+		a.mu.Unlock()
+		return Offered{Verdict: FlightWait}
 	}
 	if len(f.datagrams) >= acceptorMaxHeld {
 		// More datagrams than any flight needs, and still no ClientHello: not a
@@ -180,42 +190,62 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte, only int) Offered {
 		f.notOurs = true
 		held := append(f.datagrams, d)
 		f.datagrams = nil
+		a.mu.Unlock()
 		return Offered{Verdict: FlightNotOurs, Held: held, Err: errors.New("mimic: a flight of too many datagrams")}
 	}
 	f.datagrams = append(f.datagrams, append([]byte(nil), d...))
 	scid := make([]byte, connIDLen)
 	if _, err := rand.Read(scid); err != nil {
+		a.mu.Unlock()
 		return Offered{Verdict: FlightWait, Err: err}
 	}
-	flight, sess, k, path, err := a.srv.answer(f.datagrams, scid, only)
+	datagrams := f.datagrams
+	refuse := a.Refuse
+	f.answering = true
+	a.mu.Unlock()
+
+	flight, sess, k, path, name, err := a.srv.answer(datagrams, scid, only)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	alive := a.flights[key] == f
+	if alive {
+		f.answering = false
+	}
 	switch {
 	case errors.Is(err, ErrIncomplete):
 		return Offered{Verdict: FlightWait}
 	case flight == nil && only >= 0:
-		delete(a.flights, key)
+		if alive {
+			delete(a.flights, key)
+		}
 		return Offered{Verdict: FlightWait}
 	}
-	name := ""
-	if hello, _, err := ReadClientInitial(f.datagrams); err == nil {
-		name = askedName(hello)
-	}
 	if flight == nil {
-		f.notOurs = true
-		held := f.datagrams
-		f.datagrams = nil
+		held := datagrams
+		if alive {
+			f.notOurs = true
+			f.datagrams = nil
+		}
 		return Offered{Verdict: FlightNotOurs, Held: held, Name: name, Err: err}
 	}
-	f.datagrams = nil
-	if a.Refuse != nil && a.Refuse(k) {
-		f.refused, f.key = true, k
+	if alive {
+		f.datagrams = nil
+	}
+	if refuse != nil && refuse(k) {
+		if alive {
+			f.refused, f.key = true, k
+		}
 		return Offered{Verdict: FlightRefused, Key: k}
 	}
-	f.answer = flight
-	if _, id, ok := longHeaderCIDs(flight[0]); ok && len(id) == connIDLen {
-		a.issued[[connIDLen]byte(id)] = now
+	if alive {
+		f.answer = flight
+		if _, id, ok := longHeaderCIDs(flight[0]); ok && len(id) == connIDLen {
+			a.issued[[connIDLen]byte(id)] = now
+		}
+		f.sentAt = now
 	}
 	out := f.within(flight)
-	f.sentAt = now
 	return Offered{Verdict: FlightAnswered, Out: out, Session: sess, Key: k, Path: path, Name: name, Err: err}
 }
 
@@ -261,24 +291,33 @@ func (f *flightState) within(answer [][]byte) [][]byte {
 // past their time, and then, when every place is still taken, the oldest that
 // has not been answered. A flight that is answered is a client that may yet ask
 // again; one that is not is, at worst, half of a stranger's.
-func (a *Acceptor) roomLocked(now time.Time) bool {
+func (a *Acceptor) roomLocked(now time.Time, ip netip.Addr) bool {
 	if len(a.flights) < acceptorMaxFlights {
 		return true
 	}
 	var oldest flightKey
 	var oldestBorn time.Time
 	found := false
+	perIP := 0
 	for k, f := range a.flights {
 		if now.Sub(f.born) > acceptorRemember {
 			delete(a.flights, k)
 			continue
 		}
-		if f.answer == nil && (!found || f.born.Before(oldestBorn)) {
-			oldest, oldestBorn, found = k, f.born, true
+		if f.answer == nil {
+			if k.from.Addr() == ip {
+				perIP++
+			}
+			if !f.answering && (!found || f.born.Before(oldestBorn)) {
+				oldest, oldestBorn, found = k, f.born, true
+			}
 		}
 	}
 	if len(a.flights) < acceptorMaxFlights {
 		return true
+	}
+	if perIP >= acceptorMaxPerIP {
+		return false
 	}
 	if found {
 		delete(a.flights, oldest)

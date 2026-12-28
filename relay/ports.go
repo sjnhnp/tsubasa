@@ -53,18 +53,27 @@ type twin struct {
 }
 
 type portVia struct {
-	sock uint8
+	sock uint16
 	sure bool  // an authenticated datagram came this way
 	at   int64 // when last seen, Unix seconds, to within viaFresh
 }
 
 const (
 	viaFresh = 30               // seconds between the updates of an entry's time
-	viaLife  = 10 * time.Minute // an entry not seen for this long is dropped
+	viaLife  = 10 * time.Minute // an authenticated entry not seen for this long is dropped
+	viaTemp  = 30 * time.Second // an unauthenticated entry not seen for this long is dropped
+	maxVia   = 4096             // cap on remembered flows in PortSet.via
 )
 
 // maxSocks is how many sockets a set counts (portVia.sock).
-const maxSocks = 256
+const maxSocks = 1 << 16
+
+func viaTTL(sure bool) time.Duration {
+	if sure {
+		return viaLife
+	}
+	return viaTemp
+}
 
 // CanListen says what is wrong with an address to listen at, as far as that shows in it.
 func CanListen(addr string) error {
@@ -286,6 +295,9 @@ func flowKey(addr *net.UDPAddr) netip.AddrPort {
 // note records which socket a flow came to. sure says a datagram of it has
 // authenticated; one that has not moves nothing that one has.
 func (p *PortSet) note(addr *net.UDPAddr, sock int, sure bool) {
+	if sock < 0 || sock >= maxSocks {
+		return
+	}
 	if sock == 0 && p.known.Load() == 0 {
 		return // answered from the first, as any flow not known is
 	}
@@ -300,10 +312,39 @@ func (p *PortSet) note(addr *net.UDPAddr, sock int, sure bool) {
 		return // not on the word of a datagram that has proved nothing
 	}
 	p.mu.Lock()
-	p.via[flow] = portVia{sock: uint8(sock), sure: sure || (ok && v.sure && int(v.sock) == sock), at: now}
+	v, ok = p.via[flow]
+	if ok && v.sure && !sure && int(v.sock) != sock {
+		p.mu.Unlock()
+		return
+	}
+	if !ok && len(p.via) >= maxVia {
+		var oldestKey netip.AddrPort
+		var oldestAt int64
+		hasOldest := false
+		for k, ev := range p.via {
+			if now-ev.at >= int64(viaTTL(ev.sure)/time.Second) {
+				delete(p.via, k)
+				continue
+			}
+			if !ev.sure && (!hasOldest || ev.at < oldestAt) {
+				oldestKey, oldestAt, hasOldest = k, ev.at, true
+			}
+		}
+		if len(p.via) >= maxVia {
+			if hasOldest {
+				delete(p.via, oldestKey)
+			} else if !sure {
+				p.known.Store(int32(len(p.via)))
+				p.mu.Unlock()
+				return
+			}
+		}
+	}
+	finalSure := sure || (ok && v.sure && int(v.sock) == sock)
+	p.via[flow] = portVia{sock: uint16(sock), sure: finalSure, at: now}
 	p.known.Store(int32(len(p.via)))
 	p.mu.Unlock()
-	p.old.In(viaLife, p.pruneNow)
+	p.old.In(viaTTL(finalSure), p.pruneNow)
 }
 
 // sockFor is the socket that reaches a flow: the one it came to, or the first.
@@ -320,13 +361,13 @@ func (p *PortSet) sockFor(addr *net.UDPAddr) int {
 	return int(v.sock)
 }
 
-// prune drops the flows not seen for viaLife, and is called again when the
+// prune drops the flows not seen for their TTL, and is called again when the
 // first of those left will not have been.
 func (p *PortSet) prune(now time.Time) {
 	first := viaLife
 	p.mu.Lock()
 	for k, v := range p.via {
-		if left := viaLife - now.Sub(time.Unix(v.at, 0)); left > 0 {
+		if left := viaTTL(v.sure) - now.Sub(time.Unix(v.at, 0)); left > 0 {
 			first = min(first, left)
 		} else {
 			delete(p.via, k)

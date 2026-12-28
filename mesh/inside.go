@@ -76,7 +76,7 @@ func (m *Map) At(a netip.Addr) (ids []ID, behind bool) {
 	bits := -1
 	for _, n := range m.sorted() {
 		for _, p := range n.cert.Behind {
-			if !n.in || n.cert.Can&(Revoked|Invited) != 0 || !p.Contains(a) || p.Bits() < bits {
+			if !n.in || n.guest() || n.cert.Can&(Revoked|Invited) != 0 || !p.Contains(a) || p.Bits() < bits {
 				continue
 			}
 			if p.Bits() > bits {

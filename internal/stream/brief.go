@@ -156,10 +156,19 @@ func (c *Conn) briefTimer(now time.Time) {
 	if c.openBrief != nil && !now.Before(c.briefDue) {
 		c.openClose(c.openBrief, now)
 	}
-	for len(c.briefs) > 0 && c.briefs[0] != c.openBrief && (c.briefs[0].done || now.Sub(c.briefs[0].began) > datagramLife) {
-		c.giveUp(c.briefs[0])
-		c.briefs[0] = nil
-		c.briefs = c.briefs[1:]
+	orig := c.briefs
+	i := 0
+	for i < len(orig) && orig[i] != c.openBrief && (orig[i].done || now.Sub(orig[i].began) > datagramLife) {
+		c.giveUp(orig[i])
+		orig[i] = nil
+		i++
+	}
+	if i == len(orig) {
+		c.briefs = orig[:0]
+	} else if i > 0 {
+		c.briefs = orig[i:]
+	}
+	if i > 0 {
 		c.briefStale = true
 	}
 }

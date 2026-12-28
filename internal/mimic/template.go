@@ -229,8 +229,15 @@ func (t *Template) build(f Fill, order []int, rv reservedValues) []byte {
 			h.CipherSuites[i] = rv[reservedSuite]
 		}
 	}
+	first, last := 0, 0
 	for _, i := range order {
 		te := t.exts[i]
+		switch {
+		case te.typ == ExtPreSharedKey || te.pin > 0:
+			last++
+		case te.pin < 0:
+			first++
+		}
 		typ, body := te.typ, te.fixed
 		switch te.slot {
 		case slotSNI:
@@ -255,7 +262,10 @@ func (t *Template) build(f Fill, order []int, rv reservedValues) []byte {
 		h.Extensions = append(h.Extensions, Extension{Type: typ, Data: body})
 	}
 	if f.Early {
-		h.Extensions = slices.Insert(h.Extensions, mrand.IntN(len(h.Extensions)+1), Extension{Type: ExtEarlyData})
+		// Insert inside any pinned GREASE extension brackets (and before any
+		// pre_shared_key extension) so reserved extensions remain first and last.
+		lo, hi := first, len(h.Extensions)-last
+		h.Extensions = slices.Insert(h.Extensions, lo+mrand.IntN(hi-lo+1), Extension{Type: ExtEarlyData})
 	}
 	if f.Ticket != nil {
 		h.Extensions = append(h.Extensions, Extension{Type: ExtPreSharedKey, Data: offerTicket(f.Ticket)})

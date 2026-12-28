@@ -414,6 +414,7 @@ type Decoder struct {
 
 	retired     map[uint32]*retiredGen // recently retired generations
 	retiredList []uint32               // their ids, oldest first, bounding the set
+	retiredHead int
 	newest      uint32                 // highest generation id seen
 	seen        bool                   // whether any generation has been seen
 
@@ -467,10 +468,17 @@ const lateGrace = 200 * time.Millisecond
 
 // sweep counts the rebuilt generations whose grace has run out.
 func (d *Decoder) sweep(now time.Time) {
-	for len(d.rebuilt) > 0 && now.Sub(d.rebuilt[0].solvedAt) >= lateGrace {
-		d.finalize(d.rebuilt[0])
-		d.rebuilt[0] = nil
-		d.rebuilt = d.rebuilt[1:]
+	orig := d.rebuilt
+	i := 0
+	for i < len(orig) && now.Sub(orig[i].solvedAt) >= lateGrace {
+		d.finalize(orig[i])
+		orig[i] = nil
+		i++
+	}
+	if i == len(orig) {
+		d.rebuilt = orig[:0]
+	} else if i > 0 {
+		d.rebuilt = orig[i:]
 	}
 }
 
@@ -645,7 +653,7 @@ func (d *Decoder) Expire() time.Time {
 // Begun is when the first symbol came of generation g, or, of g none having come,
 // of the next that has one.
 func (d *Decoder) Begun(g uint32) (time.Time, bool) {
-	for n := 0; d.seen && g <= d.newest && n < 4*d.maxGens; g, n = g+1, n+1 {
+	for n := 0; d.seen && int32(d.newest-g) >= 0 && n < 4*d.maxGens; g, n = g+1, n+1 {
 		if gs := d.gens[g]; gs != nil {
 			return gs.opened, true
 		}
@@ -682,7 +690,7 @@ func (d *Decoder) gen(g uint32) *genState {
 	}
 	d.gens[g] = gs
 	d.order = append(d.order, g)
-	if !d.seen || g > d.newest {
+	if !d.seen || int32(g-d.newest) > 0 {
 		d.newest, d.seen = g, true
 	}
 	d.retireOld(now)
@@ -692,24 +700,35 @@ func (d *Decoder) gen(g uint32) *genState {
 // retireOld retires generations from the oldest: while too many are open, and
 // while the oldest is past the age limit.
 func (d *Decoder) retireOld(now time.Time) {
-	for len(d.order) > 0 {
-		old := d.order[0]
+	orig := d.order
+	i := 0
+	for i < len(orig) {
+		old := orig[i]
 		gs := d.gens[old]
 		stale := d.maxAge > 0 && gs != nil && now.Sub(gs.opened) > d.maxAge
-		if len(d.order) <= d.maxGens && !stale {
-			return
+		if len(orig)-i <= d.maxGens && !stale {
+			break
 		}
-		d.order = d.order[1:]
+		i++
 		if gs != nil {
 			d.finalize(gs)
 			delete(d.gens, old)
 		}
 		d.retired[old] = retire(gs)
 		d.retiredList = append(d.retiredList, old)
-		if len(d.retiredList) > 4*d.maxGens {
-			delete(d.retired, d.retiredList[0])
-			d.retiredList = d.retiredList[1:]
+		for len(d.retiredList)-d.retiredHead > 4*d.maxGens {
+			delete(d.retired, d.retiredList[d.retiredHead])
+			d.retiredHead++
 		}
+	}
+	if i == len(orig) {
+		d.order = orig[:0]
+	} else if i > 0 {
+		d.order = orig[i:]
+	}
+	if d.retiredHead > 0 && d.retiredHead >= len(d.retiredList)-d.retiredHead {
+		d.retiredList = append(d.retiredList[:0], d.retiredList[d.retiredHead:]...)
+		d.retiredHead = 0
 	}
 }
 
@@ -735,7 +754,7 @@ func (d *Decoder) Shortfalls(max int) []Shortfall {
 	now := d.now()
 	low := d.newest
 	for _, g := range d.order {
-		if g < low {
+		if int32(g-low) < 0 {
 			low = g
 		}
 	}

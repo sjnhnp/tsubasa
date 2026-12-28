@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
 	"github.com/sagernet/gvisor/pkg/tcpip"
@@ -35,6 +36,7 @@ type Originator struct {
 	out      func([]byte) error
 	resolver *net.Resolver
 	dnsAddr  tcpip.FullAddress
+	hasV6    atomic.Bool
 }
 
 // NewOriginator builds the stack. local is the inner (tun-addr) source address
@@ -112,6 +114,9 @@ func (o *Originator) AddAddress(a netip.Addr) error {
 	}, stack.AddressProperties{}); err != nil {
 		return errf("add address", err)
 	}
+	if a.Is6() {
+		o.hasV6.Store(true)
+	}
 	return nil
 }
 
@@ -181,12 +186,16 @@ func (o *Originator) DialContext(ctx context.Context, network, addr string) (net
 		if o.resolver == nil {
 			return nil, errors.New("netstack: no resolver for domain target")
 		}
-		ips, rerr := o.resolver.LookupIP(ctx, "ip4", host)
+		netw := "ip4"
+		if o.hasV6.Load() {
+			netw = "ip"
+		}
+		ips, rerr := o.resolver.LookupIP(ctx, netw, host)
 		if rerr != nil {
 			return nil, fmt.Errorf("netstack: resolve %s: %w", host, rerr)
 		}
 		if len(ips) == 0 {
-			return nil, errors.New("netstack: resolve " + host + ": no A record")
+			return nil, errors.New("netstack: resolve " + host + ": no address record")
 		}
 		ip = ips[0]
 	}

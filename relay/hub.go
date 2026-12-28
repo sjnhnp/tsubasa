@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"runtime"
 	"sync"
 	"time"
 
@@ -147,12 +148,98 @@ func (h *tunHub) writeToDevice(pkt []byte) error {
 	return err
 }
 
+const hubPooledSize = 2048
+
+var hubBufPool = sync.Pool{New: func() any { b := make([]byte, hubPooledSize); return &b }}
+
+type hubJob struct {
+	pkt     []byte
+	bp      *[]byte
+	deliver deliver
+}
+
+func makeHubJob(p []byte, d deliver) hubJob {
+	if len(p) <= hubPooledSize {
+		bp := hubBufPool.Get().(*[]byte)
+		pkt := (*bp)[:len(p)]
+		copy(pkt, p)
+		return hubJob{pkt: pkt, bp: bp, deliver: d}
+	}
+	return hubJob{pkt: append([]byte(nil), p...), deliver: d}
+}
+
+func hubShard(dst netip.Addr, n uint64) uint64 {
+	b := dst.As16()
+	var h uint64 = 14695981039346656037
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return h % n
+}
+
+func hubWorker(ch <-chan hubJob, wg *sync.WaitGroup) {
+	defer wg.Done()
+	var out outgoing
+	used := make([]*[]byte, 0, togetherMost)
+	release := func() {
+		out.send()
+		for i, bp := range used {
+			hubBufPool.Put(bp)
+			used[i] = nil
+		}
+		used = used[:0]
+	}
+	for first := range ch {
+		first.deliver(first.pkt, &out)
+		if first.bp != nil {
+			used = append(used, first.bp)
+		}
+		for drained := 1; drained < togetherMost; drained++ {
+			select {
+			case j, ok := <-ch:
+				if !ok {
+					release()
+					return
+				}
+				j.deliver(j.pkt, &out)
+				if j.bp != nil {
+					used = append(used, j.bp)
+				}
+			default:
+				drained = togetherMost
+			}
+		}
+		release()
+	}
+}
+
 // run reads reply packets from the device and routes each to the session that
-// owns its inner destination IP, until ctx is cancelled.
+// owns its inner destination IP, until ctx is cancelled. When multiple CPUs are
+// available, outbound encode+send is sharded by destination IP across a bounded
+// worker pool so one client never stalls the others while preserving per-client
+// packet order.
 func (h *tunHub) run(ctx context.Context) error {
 	defer untilDone(ctx, h.dev)()
 	buf := make([]byte, maxDatagram)
 	var out outgoing
+	var workers []chan hubJob
+	var wg sync.WaitGroup
+	if n := min(runtime.GOMAXPROCS(0), 16); n > 1 {
+		workers = make([]chan hubJob, n)
+		for i := range workers {
+			ch := make(chan hubJob, 64)
+			workers[i] = ch
+			wg.Add(1)
+			go hubWorker(ch, &wg)
+		}
+		defer func() {
+			for _, ch := range workers {
+				close(ch)
+			}
+			wg.Wait()
+		}()
+	}
 	at, _ := h.dev.(interface{ More([]byte) (int, bool) })
 	for ctx.Err() == nil {
 		n, err := h.dev.Read(buf)
@@ -171,7 +258,11 @@ func (h *tunHub) run(ctx context.Context) error {
 				r := h.byIP[dst]
 				h.mu.RUnlock()
 				if r.deliver != nil {
-					r.deliver(buf[:n], &out)
+					if len(workers) > 0 {
+						workers[hubShard(dst, uint64(len(workers)))] <- makeHubJob(buf[:n], r.deliver)
+					} else {
+						r.deliver(buf[:n], &out)
+					}
 				} else if h.node != nil { // it is no client's: another node's, or nobody's
 					h.node.FromHere(buf[:n])
 				}
@@ -184,7 +275,9 @@ func (h *tunHub) run(ctx context.Context) error {
 				break
 			}
 		}
-		out.send()
+		if len(workers) == 0 {
+			out.send()
+		}
 	}
 	return nil
 }

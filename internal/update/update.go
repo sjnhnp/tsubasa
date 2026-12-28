@@ -90,7 +90,20 @@ func open(ctx context.Context, address string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	got, err := http.DefaultClient.Do(q)
+	c := http.Client{
+		Transport: http.DefaultClient.Transport,
+		Timeout:   http.DefaultClient.Timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return errors.New("refusing redirect to non-HTTPS URL")
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
+	got, err := c.Do(q)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +262,7 @@ func unpack(archive string, take func(name string, mode fs.FileMode, r io.Reader
 	}
 	defer f.Close()
 	if z, err := gzip.NewReader(f); err == nil {
+		defer z.Close()
 		for t := tar.NewReader(z); ; {
 			h, err := t.Next()
 			if err == io.EOF {

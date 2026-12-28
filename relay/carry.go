@@ -156,7 +156,7 @@ type CarryPort struct {
 	closed chan struct{}
 	once   sync.Once
 
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	chans map[uint16]*carriedConn
 	last  uint16
 
@@ -200,9 +200,9 @@ func (p *CarryPort) deliver(channel uint32, pkt []byte) {
 	if channel > 0xffff {
 		return
 	}
-	p.mu.Lock()
+	p.mu.RLock()
 	c := p.chans[uint16(channel)]
-	p.mu.Unlock()
+	p.mu.RUnlock()
 	if c != nil {
 		offer(c.in, pkt, "for a session here")
 	}
@@ -275,6 +275,9 @@ func (c *carriedConn) send(b []byte, bare bool) (int, error) {
 		return 0, net.ErrClosed
 	case c.p.out <- carriedPacket(b, uint32(c.channel), bare):
 	default: // shed, as a full socket buffer does
+		if n, due := shed.count(time.Now()); due {
+			log.Printf("relay: dropped %d carried packet(s), the latest on its way into the chain: %d were waiting already", n, cap(c.p.out))
+		}
 	}
 	return len(b), nil
 }
@@ -401,7 +404,7 @@ type carriedWire struct {
 
 	deadline deadline.Deadline
 
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	carriers map[uint32]*carrier
 	last     uint32
 
@@ -468,9 +471,9 @@ func (w *carriedWire) writeBareToUDP(b []byte, addr *net.UDPAddr) (int, error) {
 
 func (w *carriedWire) send(b []byte, addr *net.UDPAddr, bare bool) (int, error) {
 	if id, channel, ok := carrierOf(addr); ok {
-		w.mu.Lock()
+		w.mu.RLock()
 		c := w.carriers[id]
-		w.mu.Unlock()
+		w.mu.RUnlock()
 		if c != nil {
 			offer(c.back, carriedPacket(b, uint32(channel), bare), "on its way back into the chain")
 		}

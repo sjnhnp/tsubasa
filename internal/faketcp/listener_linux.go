@@ -61,9 +61,10 @@ type peer struct {
 	mu    sync.Mutex // Listener.mu goes before it
 	begun bool       // the first number is known:
 	first uint32     // that of the first byte the other end sends
-	fd    int        // the system's socket, -1 where there is none (yet)
-	waits [][]byte   // what is to go by that when it is there
-	said  uint32     // the bytes that have gone by it
+	fd        int      // the system's socket, -1 where there is none (yet)
+	waits     [][]byte // what is to go by that when it is there
+	waitBytes int      // total bytes queued in waits
+	said      uint32   // the bytes that have gone by it
 	mute  bool       // it closes without a word
 	know  func()     // ends the doubt that was told (OnDoubt)
 	came  bool       // something has come by it, and these are known:
@@ -80,10 +81,11 @@ const (
 )
 
 const (
-	maxPeers = 4096 // connections at once
-	backlog  = 4096
-	mostWait = 64      // datagrams that wait for the system's socket
-	maxAhead = 1 << 16 // how far into a connection what says whose it is may be
+	maxPeers     = 4096 // connections at once
+	backlog      = 4096
+	mostWait     = 64        // datagrams that wait for the system's socket
+	maxWaitBytes = 64 * 1024 // total bytes that wait for the system's socket
+	maxAhead     = 1 << 16   // how far into a connection what says whose it is may be
 )
 
 // How long nothing comes by a connection before it is over, before it is in doubt whose it is, and before one is over that
@@ -204,7 +206,7 @@ func (l *Listener) has(fd int, from netip.AddrPort) {
 		}
 	}
 	_ = p.say(p.waits)
-	p.waits = nil
+	p.waits, p.waitBytes = nil, 0
 }
 
 // keep has a connection be one of those known (l.mu).
@@ -225,7 +227,7 @@ func (p *peer) hasNone() bool {
 func (l *Listener) makeRoom() bool {
 	var eldest *peer
 	for _, p := range l.peers {
-		if p.state.Load() < gone && (eldest == nil || p.heard.Load() < eldest.heard.Load()) {
+		if p.state.Load() == theSystems && (eldest == nil || p.heard.Load() < eldest.heard.Load()) {
 			eldest = p
 		}
 	}
@@ -738,8 +740,9 @@ func (l *Listener) write(p *peer, data [][]byte) (done bool, err error) {
 		return true, net.ErrClosed
 	case p.fd < 0:
 		for _, d := range data {
-			if len(p.waits) < mostWait {
+			if len(p.waits) < mostWait && p.waitBytes+len(d) <= maxWaitBytes {
 				p.waits = append(p.waits, bytes.Clone(d))
+				p.waitBytes += len(d)
 			}
 		}
 		return true, nil

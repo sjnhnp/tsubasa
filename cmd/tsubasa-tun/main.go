@@ -96,6 +96,7 @@ func main() {
 	maxRate := flag.String("max-rate", "", "server: the most the streams sent to clients take on the wire, in bits a second with IP and UDP headers counted, as 100M (k, M, G): the machine's port speed, which the stream rate control then never goes above. Shared by the clients: what one does not use, the others may. What goes as packets is not held to it")
 	connWindow := flag.String("conn-window", "", "server, with -streams: how far a client's streams may run ahead of what is read here, all together, as 32M (K, M, G): what each client's streams may make this server hold; 64M unless set, or a quarter of the memory the server keeps within where that is less. One stream has half of it at the most; over a long, fast path more of it lets one go faster")
 	streams := flag.Bool("streams", false, "server: take TCP connections from clients as reliable streams and open them here, resolving names here too (yamabiko's SOCKS mode uses them when this is on); off, TCP is carried inside the tunnel")
+	workers := flag.Int("workers", 1, "server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)")
 	gateway := flag.Bool("gateway", false, "server: act as an internet gateway (enable ip_forward + NAT the tunnel subnet; auto-reverted on exit)")
 	firewall := flag.Bool("firewall", true, "server, on Linux: have rules of this server's own in the host's firewall while it runs, beside the host's (docs/how-it-works.md, A server and its host's firewall); the log says which. false: leave the firewall alone")
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
@@ -233,6 +234,7 @@ func main() {
 		cfg.LookName = *lookName
 	} else {
 		cfg.Streams = *streams
+		cfg.Workers = *workers
 		cfg.ClientToClient = *clientToClient
 		cfg.NoTailRepair = !*tailRepair
 		cfg.LookTarget = *lookSite
@@ -437,7 +439,7 @@ func main() {
 		}
 		err := runTunServer(ctx, dev, cfg, tunServerOptions{
 			listen: *listen, transport: *transport, idle: *idle, gateway: *gateway, firewall: *firewall,
-			tunSubnet: tunSubnet, multi: *multi,
+			tunSubnet: tunSubnet, multi: *multi, workers: *workers,
 			begins: func(srv *relay.Server) {
 				if goesOn {
 					log.Printf("tsubasa-tun server: goes on with %d connection(s) that clients have open, and %d socket(s) of theirs", len(held.Conns), len(socks))
@@ -579,6 +581,7 @@ func (was *adapter) open(files []*os.File, name string, is adapter) (*tun.Device
 type tunServerOptions struct {
 	listen, transport, tunSubnet string
 	idle                         time.Duration
+	workers                      int
 	gateway, multi, firewall     bool
 	begins                       func(*relay.Server) // told of it before it runs
 }
@@ -599,7 +602,7 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 	if !cfg.ClientToClient && (opts.multi || opts.transport == "auto") {
 		log.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")
 	}
-	conn, err := relay.ListenWire(opts.listen, opts.transport, false)
+	conn, err := relay.ListenWire(opts.listen, opts.transport, opts.workers > 1)
 	if err != nil {
 		return fmt.Errorf("listen (%s): %w", opts.transport, err)
 	}

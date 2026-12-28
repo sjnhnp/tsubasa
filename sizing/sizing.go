@@ -92,7 +92,7 @@ func (p Params) Validate() error {
 		return fmt.Errorf("sizing: MaxWire %d too small for overhead %d + frag header %d",
 			p.MaxWire, p.Overhead, p.FragHdr)
 	}
-	if p.Win.active() && p.Win.Lo <= p.Overhead+p.FragHdr && p.Win.Hi >= p.MaxWire {
+	if p.Win.active() && p.Win.Lo <= p.Overhead+p.FragHdr+1 && p.Win.Hi >= p.MaxWire {
 		return fmt.Errorf("sizing: window [%d,%d] swallows every legal size up to MaxWire %d",
 			p.Win.Lo, p.Win.Hi, p.MaxWire)
 	}

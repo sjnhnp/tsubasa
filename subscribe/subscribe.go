@@ -266,7 +266,16 @@ func Fetch(ctx context.Context, subURL string) ([]Node, error) {
 // reports success if the decoded bytes actually look like a node list, so a
 // plaintext subscription is left untouched.
 func tryBase64(text string) (string, bool) {
-	compact := strings.Join(strings.Fields(text), "") // base64 may be wrapped
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case ' ', '\t', '\r', '\n', '\v', '\f':
+			continue
+		}
+		b.WriteByte(text[i])
+	}
+	compact := b.String() // base64 may be wrapped
 	for _, enc := range []*base64.Encoding{
 		base64.StdEncoding, base64.RawStdEncoding,
 		base64.URLEncoding, base64.RawURLEncoding,

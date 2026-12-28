@@ -176,6 +176,7 @@ func (c *Client) openUnderTCP(l *link.Link, mw *multiWire) {
 	c.size(l, mw, true)
 	if err := c.drawFlow(l, mw, path, placeAt(to), true); err != nil {
 		l.NoneApart() // the next to have its number may be a flow over UDP
+		c.size(l, mw, false)
 		c.cfg.logf("transport auto: path %d: %v", path, err)
 	}
 }

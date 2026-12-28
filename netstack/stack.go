@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"time"
 
 	"github.com/sagernet/gvisor/pkg/tcpip"
 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
@@ -72,7 +73,12 @@ func (t stackTCP) Cut() {
 	defer t.wq.EventUnregister(&entry)
 	small() // and it tells of it now, if that is so already
 	if s := tcp.EndpointState(t.ep.State()); s != tcp.StateError && s != tcp.StateClose {
-		<-told
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-told:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 	t.ep.Abort()
 }

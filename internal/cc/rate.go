@@ -863,7 +863,7 @@ func (b *Rate) lossFactor() float64 {
 	if b.fateRuns < 1 || b.congested || b.lossDown >= 1 {
 		return 1
 	}
-	return 1 / (1 - b.lossDown)
+	return min(1/(1-b.lossDown), 20.0)
 }
 
 func (b *Rate) checkFullPipe(rs rateSample) {

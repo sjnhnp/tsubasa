@@ -67,7 +67,7 @@ func (b *Buffer) Push(seq uint32, payload []byte, now time.Time, emit func([]byt
 		if b.span > 0 {
 			b.span--
 		}
-		b.retire(emit)
+		b.retire(emit, false)
 	case int32(d) < 0:
 		if at, ok := b.skipped[seq]; ok {
 			delete(b.skipped, seq) // late or not, at most once
@@ -89,7 +89,7 @@ func (b *Buffer) Push(seq uint32, payload []byte, now time.Time, emit func([]byt
 			return // a duplicate of one held
 		}
 		*s = slot{payload, now, true}
-		if b.held == 0 {
+		if b.held == 0 || now.Before(b.since) {
 			b.since = now
 		}
 		b.held++
@@ -153,6 +153,7 @@ func (b *Buffer) Reset() {
 func (b *Buffer) skipTo(to uint32, now time.Time, emit func([]byte)) {
 	gap := b.head                  // the first of the run of missing sequences being passed
 	walk := min(to-b.head, b.span) // only the slots of the span can be filled
+	needRescan := false
 	for i := uint32(0); i < walk; i++ {
 		seq := b.head + i
 		s := &b.ring[seq&b.mask]
@@ -161,6 +162,9 @@ func (b *Buffer) skipTo(to uint32, now time.Time, emit func([]byte)) {
 		}
 		b.noteSkipped(gap, seq, now)
 		emit(s.payload)
+		if s.at.Equal(b.since) {
+			needRescan = true
+		}
 		*s = slot{}
 		b.held--
 		gap = seq + 1
@@ -168,18 +172,21 @@ func (b *Buffer) skipTo(to uint32, now time.Time, emit func([]byte)) {
 	b.noteSkipped(gap, to, now)
 	b.span -= walk
 	b.head = to
-	b.retire(emit)
+	b.retire(emit, needRescan)
 }
 
 // retire delivers the packets at the head for as long as its slot is filled,
 // and has since follow what is still held.
-func (b *Buffer) retire(emit func([]byte)) {
+func (b *Buffer) retire(emit func([]byte), needRescan bool) {
 	for b.span > 0 {
 		s := &b.ring[b.head&b.mask]
 		if !s.full {
 			break
 		}
 		emit(s.payload)
+		if s.at.Equal(b.since) {
+			needRescan = true
+		}
 		*s = slot{}
 		b.held--
 		b.head++
@@ -187,6 +194,9 @@ func (b *Buffer) retire(emit func([]byte)) {
 	}
 	if b.held == 0 {
 		b.span, b.since = 0, time.Time{}
+		return
+	}
+	if !needRescan {
 		return
 	}
 	// The oldest of what is still held: the head is waited for from when the

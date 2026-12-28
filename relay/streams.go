@@ -446,6 +446,10 @@ func (s *Server) sendStreamBatch(st *serverStreams, path uint8, token uint32, pk
 	ss.sent.Add(1)
 	peer, _ := ss.snapshot()
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
+	defer func() {
+		clear(st.wires)
+		clear(st.addrs)
+	}()
 	room := batchRoom.Get().(*[64][2048]byte)
 	defer batchRoom.Put(room)
 	var firstErr error
@@ -481,8 +485,6 @@ func (s *Server) sendStreamBatch(st *serverStreams, path uint8, token uint32, pk
 	if n := st.batch.takeLong(); n > 0 {
 		s.fits(ss.link, st.addrs[n-1])
 	}
-	clear(st.wires)
-	clear(st.addrs)
 	return firstErr
 }
 
@@ -988,7 +990,10 @@ func (c *Client) streamConn() *clientStreams {
 		if c.streams == cs {
 			c.streams = nil
 		}
-		c.learned = map[string]rstream.Learned{server: cs.conn.Learned()}
+		if c.learned == nil {
+			c.learned = make(map[string]rstream.Learned)
+		}
+		c.learned[server] = cs.conn.Learned()
 	}()
 	traceStream(c.cfg.logf, "to the exit", cs.conn)
 	return cs

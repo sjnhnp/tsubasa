@@ -327,6 +327,7 @@ type Conn struct {
 	turns        [3]uint64  // turns of the loop: for a packet, for the timer, for anything else
 	flushes      uint64     // calls of SendBatch
 	fed          []*Stream  // streams this turn took bytes from: their writers are woken at its end
+	snapStreams  []*Stream  // reused snapshot of c.streams in sendAll
 	trace        [24]string // the latest notable events, for Dump
 	traceN       int
 	out          *batch       // packets built and waiting for SendBatch
@@ -1144,7 +1145,7 @@ func (c *Conn) onPacketOn(path uint8, p []byte, now time.Time) (kept bool) {
 		// being held. A repair is held by its stripe, however far above the
 		// watermark its own number is: the oldest stripe must never keep out
 		// what it waits for.
-		if (isMember && (c.store.held > c.recvCap() || !c.setFits(of, pn))) || (repair != nil && !isMember && !c.setFits(repair.off, repair.off+repair.max)) {
+		if (isMember && (of < c.store.base || c.store.held > c.recvCap() || !c.setFits(of, pn))) || (repair != nil && !isMember && !c.setFits(repair.off, repair.off+repair.max)) {
 			return false
 		}
 		var keep []byte
@@ -1789,7 +1790,7 @@ func (c *Conn) wantSend() bool {
 
 func (c *Conn) sendAll(now time.Time) {
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
+	ss := c.snapStreams[:0]
 	for _, s := range c.streams {
 		ss = append(ss, s)
 	}
@@ -1797,6 +1798,8 @@ func (c *Conn) sendAll(now time.Time) {
 	candidates := c.queueWindowUpdates(now, ss)
 	c.sendQueued(now)
 	c.reap(candidates)
+	clear(ss)
+	c.snapStreams = ss[:0]
 }
 
 // sendQueued finishes the send, including the deferred flush and writer wakeups, before reap.
@@ -2166,7 +2169,7 @@ func (c *Conn) charge(size int, rate float64, now time.Time) {
 // has been heard of the paths for a while, any of them may be the quickest now: it goes by
 // as many as data may go over.
 func (c *Conn) twice(pn uint64, reports, own []byte, rate float64, now time.Time) {
-	first, size, by := c.lane, len(reports)+len(own), uint32(1)<<c.id
+	first, size, by := c.lane, len(reports)+len(own), uint64(1)<<c.id
 	at, trip, lost := first.bring(size, 2, now), first.pv.SRTT, first.pv.OwnLoss
 	for n := max(c.spread, 2) - 1; n > 0; n-- {
 		var l *lane
@@ -2389,8 +2392,10 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 			c.windowsDue = false
 		}
 	}
-	for len(c.ctrl) > 0 {
-		f := c.ctrl[0]
+	origCtrl := c.ctrl
+	ci := 0
+	for ci < len(origCtrl) {
+		f := origCtrl[ci]
 		var nb []byte
 		switch f.typ {
 		case fMaxData:
@@ -2405,7 +2410,12 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 		}
 		b = nb
 		frames = append(frames, sentFrame{typ: f.typ, id: f.id})
-		c.ctrl = c.ctrl[1:]
+		ci++
+	}
+	if ci == len(origCtrl) {
+		c.ctrl = origCtrl[:0]
+	} else if ci > 0 {
+		c.ctrl = origCtrl[ci:]
 	}
 	if !c.reads312() {
 		b, frames = c.fillDatagrams(b, maxPacket, frames)
@@ -2553,9 +2563,16 @@ func (c *Conn) reap(candidates []*Stream) {
 			c.forget(id, high)
 		}
 	}
-	for len(c.goneOrder) > 0 && time.Since(c.forgotten[c.goneOrder[0]].at) > time.Minute {
-		delete(c.forgotten, c.goneOrder[0])
-		c.goneOrder = c.goneOrder[1:]
+	origGone := c.goneOrder
+	gi := 0
+	for gi < len(origGone) && time.Since(c.forgotten[origGone[gi]].at) > time.Minute {
+		delete(c.forgotten, origGone[gi])
+		gi++
+	}
+	if gi == len(origGone) {
+		c.goneOrder = origGone[:0]
+	} else if gi > 0 {
+		c.goneOrder = origGone[gi:]
 	}
 }
 

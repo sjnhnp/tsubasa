@@ -47,8 +47,9 @@ type multiWire struct {
 // pathWire is one wire of a multiWire.
 type pathWire struct {
 	w    wireConn
-	to   *net.UDPAddr // where it goes, of one that the handshake went out on
-	gone atomic.Bool  // closed on purpose: its reader ends without a word
+	to   *net.UDPAddr  // where it goes, of one that the handshake went out on
+	gone atomic.Bool   // closed on purpose: its reader ends without a word
+	stop chan struct{} // closed when gone is set
 }
 
 var multiReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram); return &b }}
@@ -65,7 +66,7 @@ func newMultiWire(first wireConn, more []wireConn) *multiWire {
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
 	}
-	pw := &pathWire{w: first}
+	pw := &pathWire{w: first, stop: make(chan struct{})}
 	m.paths[0].Store(pw)
 	m.all = append(m.all, pw)
 	m.noteLooks()
@@ -96,7 +97,7 @@ func (m *multiWire) asks(path uint8) *net.UDPAddr {
 // the path had, which is read for retiredFor more and then closed. It reports
 // false, and closes w, when the multiWire is closed. asked: see pathWire.to.
 func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
-	pw := &pathWire{w: w, to: asked}
+	pw := &pathWire{w: w, to: asked, stop: make(chan struct{})}
 	m.mu.Lock()
 	select {
 	case <-m.closed:
@@ -144,7 +145,9 @@ func (m *multiWire) over(path uint8) bool {
 
 // drop closes one wire and forgets it.
 func (m *multiWire) drop(pw *pathWire) {
-	pw.gone.Store(true)
+	if pw.gone.CompareAndSwap(false, true) {
+		close(pw.stop)
+	}
 	_ = pw.w.Close()
 	m.mu.Lock()
 	for i, x := range m.all {
@@ -211,6 +214,9 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 		}
 		select {
 		case m.in <- (*bp)[:n]:
+		case <-pw.stop:
+			multiReadPool.Put(bp)
+			return
 		case <-m.closed:
 			multiReadPool.Put(bp)
 			return
@@ -288,7 +294,9 @@ func (m *multiWire) Close() error {
 		m.all, m.asked = nil, nil
 		m.mu.Unlock()
 		for _, pw := range all {
-			pw.gone.Store(true)
+			if pw.gone.CompareAndSwap(false, true) {
+				close(pw.stop)
+			}
 			if cerr := pw.w.Close(); cerr != nil && err == nil {
 				err = cerr
 			}

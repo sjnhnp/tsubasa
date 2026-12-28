@@ -154,8 +154,13 @@ func (s *Stream) waitDatagram() error {
 
 // nextDatagram takes the oldest unread one. The caller holds s.mu.
 func (s *Stream) nextDatagram() (p []byte) {
-	p, s.dgIn[0] = s.dgIn[0], nil
-	s.dgIn = s.dgIn[1:]
+	orig := s.dgIn
+	p, orig[0] = orig[0], nil
+	if len(orig) == 1 {
+		s.dgIn = orig[:0]
+	} else {
+		s.dgIn = orig[1:]
+	}
 	s.dgHeld -= len(p)
 	return p
 }
@@ -213,12 +218,14 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := time.Now()
-	for len(c.dgOut) > 0 {
-		d := c.dgOut[0]
+	orig := c.dgOut
+	i := 0
+	for i < len(orig) {
+		d := orig[i]
 		if now.Sub(d.at) > datagramMaxAge {
 			c.crowded = now
-			c.dgOut[0] = outDatagram{}
-			c.dgOut = c.dgOut[1:]
+			orig[i] = outDatagram{}
+			i++
 			c.dgDropped++
 			continue
 		}
@@ -226,8 +233,8 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 		if len(nb) > maxPacket {
 			if c.headLen+len(nb)-len(b) > maxPacket+c.left {
 				// A packet with nothing else in it, nor behind it, cannot hold it either.
-				c.dgOut[0] = outDatagram{}
-				c.dgOut = c.dgOut[1:]
+				orig[i] = outDatagram{}
+				i++
 				c.dgDropped++
 				continue
 			}
@@ -238,10 +245,15 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 			c.crowded = now
 		}
 		frames = append(frames, sentFrame{typ: fDatagram, id: d.s.id})
-		c.dgOut[0] = outDatagram{}
-		c.dgOut = c.dgOut[1:]
+		orig[i] = outDatagram{}
+		i++
 		c.dgSent++
 		c.newData = true
+	}
+	if i == len(orig) {
+		c.dgOut = orig[:0]
+	} else if i > 0 {
+		c.dgOut = orig[i:]
 	}
 	c.dgWait.Store(len(c.dgOut) > 0)
 	return b, frames

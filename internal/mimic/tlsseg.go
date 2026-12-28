@@ -214,7 +214,7 @@ func buildTLSHello(tmpl *Template, o Opening) (hi *crypto.HybridInitiator, recor
 // the server's passwords: the answer, in as many pieces as have to begin a segment
 // where one is of so much at the most, the session and which password. ErrNotOurs is
 // any other record; ErrRefusedKey a hello under a refused password.
-func (s *Server) answerTLSSegments(record []byte, most int, refuse func(key int) bool) (segments [][]byte, sess *crypto.Session, key int, path *crypto.PathJoin, err error) {
+func (s *Server) answerTLSSegments(record []byte, most, only int, refuse func(key int) bool) (segments [][]byte, sess *crypto.Session, key int, path *crypto.PathJoin, err error) {
 	typ, body, rest, ok := cutRecord(record)
 	if !ok || len(rest) != 0 || typ != recHandshake || len(body) < 4 || body[0] != 1 || 4+(int(body[1])<<16|int(body[2])<<8|int(body[3])) != len(body) {
 		return nil, nil, 0, nil, ErrNotOurs
@@ -256,7 +256,7 @@ func (s *Server) answerTLSSegments(record []byte, most int, refuse func(key int)
 	if room == 0 {
 		room = min(sizes[0], most-front-recHeaderLen)
 	}
-	reply, sess, key, path, err := s.resp.AcceptHybridPath(init, -1, room-echNonceLen)
+	reply, sess, key, path, err := s.resp.AcceptHybridPath(init, only, room-echNonceLen)
 	if reply == nil {
 		return nil, nil, 0, nil, fmt.Errorf("%w: %v", ErrNotOurs, err)
 	}
@@ -351,12 +351,14 @@ type SegAcceptor struct {
 }
 
 type segFlight struct {
-	born   time.Time
-	head   segPart   // what a hello begins with, as far as it is there without a gap
-	others []segPart // segments that came without one, or behind a gap
-	answer [][]byte
-	sentAt time.Time
-	hello  []byte // the hello that was answered
+	born      time.Time
+	head      segPart   // what a hello begins with, as far as it is there without a gap
+	others    []segPart // segments that came without one, or behind a gap
+	bytes     int       // total bytes held in head and others
+	answering bool
+	answer    [][]byte
+	sentAt    time.Time
+	hello     []byte // the hello that was answered
 }
 
 type segPart struct {
@@ -376,24 +378,22 @@ func NewSegAcceptor(srv *Server, now func() time.Time) *SegAcceptor {
 // Offer takes a segment that is no data packet of a session and says what
 // became of it.
 func (a *SegAcceptor) Offer(from SegFrom, seg []byte) SegOffered {
+	return a.OfferFor(from, seg, -1)
+}
+
+// OfferFor is Offer trying only the password at place only when only >= 0.
+func (a *SegAcceptor) OfferFor(from SegFrom, seg []byte, only int) SegOffered {
 	now := a.now()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	f := a.flights[from.Addr]
 	if f != nil && (now.Sub(f.born) > acceptorRemember || from.At == 0 && f.answer != nil && !bytes.HasPrefix(f.hello, seg)) {
 		delete(a.flights, from.Addr) // old, or of the connection before this
 		f = nil
 	}
 	if f == nil {
-		if len(a.flights) >= acceptorMaxFlights {
-			for addr, old := range a.flights {
-				if now.Sub(old.born) > acceptorRemember {
-					delete(a.flights, addr)
-				}
-			}
-			if len(a.flights) >= acceptorMaxFlights {
-				return SegOffered{Verdict: SegWait}
-			}
+		if !a.roomLocked(now, from.Addr.Addr()) {
+			a.mu.Unlock()
+			return SegOffered{Verdict: SegWait}
 		}
 		f = &segFlight{born: now}
 		a.flights[from.Addr] = f
@@ -407,52 +407,130 @@ func (a *SegAcceptor) Offer(from SegFrom, seg []byte) SegOffered {
 		case !again && !bytes.Contains(f.hello, seg) && !isFinished(seg):
 			no := make([]byte, tlsAlertLen)
 			_, _ = rand.Read(no)
+			a.mu.Unlock()
 			return SegOffered{Verdict: SegFalse, Out: [][]byte{appendRecord(nil, recApplicationData, 0x0303, no)}}
 		case !again || now.Sub(f.sentAt) < segResendGap:
+			a.mu.Unlock()
 			return SegOffered{Verdict: SegRepeat}
 		}
 		f.sentAt = now
-		return SegOffered{Verdict: SegRepeat, Out: f.answer}
+		out := f.answer
+		a.mu.Unlock()
+		return SegOffered{Verdict: SegRepeat, Out: out}
+	}
+	if f.answering {
+		a.mu.Unlock()
+		return SegOffered{Verdict: SegWait}
 	}
 	record, ours := f.gather(from.At, seg)
 	if ours && record == nil {
+		a.mu.Unlock()
 		return SegOffered{Verdict: SegWait}
 	}
-	var segments [][]byte
-	var sess *crypto.Session
-	var path *crypto.PathJoin
-	key, err := 0, ErrNotOurs
-	if ours {
-		most := from.Most
-		if most <= 0 {
-			most = TLSSegment
-		}
-		segments, sess, key, path, err = a.srv.answerTLSSegments(record, most, a.Refuse)
+	if !ours {
+		delete(a.flights, from.Addr)
+		a.mu.Unlock()
+		return SegOffered{Verdict: SegNotOurs, Err: ErrNotOurs}
+	}
+	most := from.Most
+	if most <= 0 {
+		most = TLSSegment
+	}
+	refuse := a.Refuse
+	f.answering = true
+	a.mu.Unlock()
+
+	segments, sess, key, path, err := a.srv.answerTLSSegments(record, most, only, refuse)
+	name := ""
+	if segments != nil {
+		name = askedName(record[recHeaderLen:])
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	alive := a.flights[from.Addr] == f
+	if alive {
+		f.answering = false
 	}
 	switch {
 	case errors.Is(err, ErrRefusedKey):
-		delete(a.flights, from.Addr)
+		if alive {
+			delete(a.flights, from.Addr)
+		}
 		return SegOffered{Verdict: SegRefused, Key: key}
+	case segments == nil && only >= 0:
+		if alive {
+			delete(a.flights, from.Addr)
+		}
+		return SegOffered{Verdict: SegWait}
 	case segments == nil:
-		delete(a.flights, from.Addr)
+		if alive {
+			delete(a.flights, from.Addr)
+		}
 		return SegOffered{Verdict: SegNotOurs, Err: err}
 	}
-	f.head, f.others = segPart{}, nil
-	f.answer, f.hello, f.sentAt = segments, record, now
-	return SegOffered{Verdict: SegAnswered, Out: segments, Session: sess, Path: path, Key: key, Name: askedName(record[recHeaderLen:]), Err: err}
+	if alive {
+		f.head, f.others, f.bytes = segPart{}, nil, 0
+		f.answer, f.hello, f.sentAt = segments, record, a.now()
+	}
+	return SegOffered{Verdict: SegAnswered, Out: segments, Session: sess, Path: path, Key: key, Name: name, Err: err}
+}
+
+func (a *SegAcceptor) roomLocked(now time.Time, ip netip.Addr) bool {
+	if len(a.flights) < acceptorMaxFlights {
+		return true
+	}
+	var oldest netip.AddrPort
+	var oldestBorn time.Time
+	found := false
+	perIP := 0
+	for addr, old := range a.flights {
+		if now.Sub(old.born) > acceptorRemember {
+			delete(a.flights, addr)
+			continue
+		}
+		if old.answer == nil {
+			if addr.Addr() == ip {
+				perIP++
+			}
+			if !old.answering && (!found || old.born.Before(oldestBorn)) {
+				oldest, oldestBorn, found = addr, old.born, true
+			}
+		}
+	}
+	if len(a.flights) < acceptorMaxFlights {
+		return true
+	}
+	if perIP >= acceptorMaxPerIP {
+		return false
+	}
+	if found {
+		delete(a.flights, oldest)
+		return true
+	}
+	return false
 }
 
 // gather puts a segment to those that came, and is the hello's record once it is whole. It is not ours when a connection
 // begins with something else, and when what begins it is too long.
 func (f *segFlight) gather(at int, seg []byte) (record []byte, ours bool) {
+	if len(seg) > maxSegFlightBytes {
+		return nil, false
+	}
 	switch {
 	case isHelloHead(seg):
-		if at < 0 || at != f.head.at || len(seg) > len(f.head.b) { // or it is there already
+		whole := recHeaderLen + int(binary.BigEndian.Uint16(seg[3:]))
+		if len(seg) > whole || whole > helloMost {
+			return nil, false
+		}
+		if (at < 0 || at != f.head.at || len(seg) > len(f.head.b)) && f.bytes-len(f.head.b)+len(seg) <= maxSegFlightBytes { // or it is there already
+			f.bytes += len(seg) - len(f.head.b)
 			f.head = segPart{at, bytes.Clone(seg)}
 		}
 	case at == 0:
 		return nil, false
-	case len(f.others) < segOthers:
+	case len(f.others) < segOthers && f.bytes+len(seg) <= maxSegFlightBytes:
+		f.bytes += len(seg)
 		f.others = append(f.others, segPart{at, bytes.Clone(seg)})
 	}
 	if f.head.b == nil {
@@ -469,8 +547,11 @@ func (f *segFlight) gather(at int, seg []byte) (record []byte, ours bool) {
 			if o.at < f.head.at || known < 0 {
 				return false
 			}
+			f.bytes -= len(o.b)
 			if rest := o.b[min(known, len(o.b)):]; len(rest) > 0 {
-				f.head.b = append(f.head.b, rest[:min(len(rest), whole-len(f.head.b))]...)
+				add := rest[:min(len(rest), whole-len(f.head.b))]
+				f.head.b = append(f.head.b, add...)
+				f.bytes += len(add)
 				more = true
 			}
 			return true
@@ -488,8 +569,9 @@ func (f *segFlight) gather(at int, seg []byte) (record []byte, ours bool) {
 }
 
 const (
-	segOthers    = 4                    // how many segments are kept behind a gap
-	segResendGap = 5 * time.Millisecond // a hello again that comes sooner than this after the answer came with the one before
+	segOthers         = 4                    // how many segments are kept behind a gap
+	maxSegFlightBytes = 16 * 1024            // total bytes buffered in one segFlight before answer
+	segResendGap      = 5 * time.Millisecond // a hello again that comes sooner than this after the answer came with the one before
 )
 
 // isFinished reports whether a segment is what a client sends when it has its answer (SegClient.Finished).

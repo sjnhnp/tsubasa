@@ -45,6 +45,7 @@ const (
 	most   = 100 - copies           // questions that finding those nodes may take
 	within = 8 * time.Second        // after which there are no more
 	keeps  = 100                    // nodes that are remembered
+	maxAll = 512                    // candidate nodes kept closest to target in look
 )
 
 var (
@@ -284,6 +285,14 @@ func (n *Node) look(ctx context.Context, key ed25519.PublicKey) (p place, err er
 			x, y := a.id.xor(target), b.id.xor(target)
 			return bytes.Compare(x[:], y[:])
 		})
+		if len(all) > maxAll {
+			for _, s := range all[maxAll:] {
+				if s.asked.IsZero() {
+					delete(by, of(s.at))
+				}
+			}
+			all = all[:maxAll]
+		}
 	}
 	n.mu.Lock()
 	maps.DeleteFunc(n.out, func(_ question, a asked) bool { return time.Since(a.at) > within })

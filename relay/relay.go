@@ -24,6 +24,7 @@ import (
 	mrand "math/rand/v2"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -592,7 +593,7 @@ type Server struct {
 	// configured UDP upstream; a Middle overrides it to splice in the next hop.
 	newUpstream func(ctx context.Context, sid uint32) (upConn, error)
 
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	sessions map[uint32]*serverSession
 	reaper   due.Timer
 	// sole is what every session's datagrams are under, where that is one
@@ -952,9 +953,9 @@ func (s *Server) unwrap(pkt []byte, addr *net.UDPAddr, underTCP bool) (inner []b
 // session is the session named sid, if it is under w. A bare w is any key's:
 // nothing in a bare datagram says which.
 func (s *Server) session(sid uint32, w worn) *serverSession {
-	s.mu.Lock()
+	s.mu.RLock()
 	ss := s.sessions[sid]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if ss == nil || ss.as != w.as || w.key != nil && ss.key != w.key {
 		return nil
 	}
@@ -964,8 +965,8 @@ func (s *Server) session(sid uint32, w worn) *serverSession {
 // hinted is what a datagram from from was last under: from its address and
 // port (exact), or failing that from its address.
 func (s *Server) hinted(from netip.AddrPort) (w worn, exact, ok bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if w, ok = s.hints[from]; ok {
 		return w, true, true
 	}
@@ -989,7 +990,7 @@ func (s *Server) hint(from netip.AddrPort, w worn) {
 // settle works out again what follows from which sessions there are: what they
 // are all under, and the sites strangers are carried to.
 func (s *Server) settle() {
-	s.mu.Lock()
+	s.mu.RLock()
 	var one *worn
 	var several bool
 	var asking []*serverSession
@@ -1007,7 +1008,7 @@ func (s *Server) settle() {
 		one = nil
 	}
 	s.sole.Store(one)
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	slices.SortFunc(asking, func(a, b *serverSession) int { return cmp.Compare(a.born, b.born) })
 	var sites []string
 	for _, ss := range asking {
@@ -1628,6 +1629,12 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, w worn, site s
 			delete(s.sessions, l.ID())
 		}
 		s.mu.Unlock()
+		ss.rbMu.Lock()
+		if ss.rbTimer != nil {
+			ss.rbTimer.Stop()
+			ss.rbDue = time.Time{}
+		}
+		ss.rbMu.Unlock()
 		close(ss.done)
 		_ = up.Close()
 		return
@@ -1810,6 +1817,12 @@ func (s *Server) reap() {
 
 func (s *Server) closeSession(ss *serverSession) {
 	close(ss.done)
+	ss.rbMu.Lock()
+	if ss.rbTimer != nil {
+		ss.rbTimer.Stop()
+		ss.rbDue = time.Time{}
+	}
+	ss.rbMu.Unlock()
 	if ss.key != nil {
 		ss.key.in.Add(ss.in.Load())
 		ss.key.out.Add(ss.out.Load())
@@ -1818,11 +1831,20 @@ func (s *Server) closeSession(ss *serverSession) {
 		_ = ss.upstream().Close()
 	}
 	s.current.CompareAndSwap(ss, nil)
-	if peer, _ := ss.snapshot(); peer != nil {
-		s.mu.Lock()
+	ss.mu.Lock()
+	peer := ss.peer
+	paths := ss.paths
+	ss.mu.Unlock()
+	s.mu.Lock()
+	if peer != nil {
 		delete(s.hints, peer.AddrPort())
-		s.mu.Unlock()
 	}
+	for _, p := range paths {
+		if p != nil {
+			delete(s.hints, p.AddrPort())
+		}
+	}
+	s.mu.Unlock()
 	s.settle()
 	if s.hub != nil {
 		for _, ip := range ss.inners() {
@@ -1929,10 +1951,10 @@ func (s *Server) inPlaceOf(ss *serverSession, proof []byte) {
 		return
 	}
 	sid := binary.BigEndian.Uint32(proof)
-	s.mu.Lock()
+	s.mu.RLock()
 	old := s.sessions[sid]
 	by, ousted := s.ousted[sid]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if ousted && by != ss.link.ID() {
 		s.crowded("two clients use this server, which is for one, and what comes back goes to the later one. The other has its pages, and no answers to DNS or any other UDP: start the server with -multi, and give each device a tun-addr of its own")
 	}
@@ -1990,8 +2012,8 @@ func (s *Server) follows(ss, old *serverSession) {
 
 // live is the sessions that somebody may be heard on.
 func (s *Server) live() (l []*serverSession) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, ss := range s.sessions {
 		if ss.link != nil && !ss.resting() && ss.heir.Load() == nil {
 			l = append(l, ss)
@@ -2013,6 +2035,9 @@ func (s *Server) leave() {
 func (s *Server) farewell() {
 	for _, ss := range s.live() {
 		peer, _ := ss.snapshot()
+		if peer == nil {
+			continue
+		}
 		for _, w := range ss.link.Farewell(s.holding.Err() != nil) {
 			_, _ = s.writeTo(ss, w, peer)
 		}
@@ -3128,6 +3153,9 @@ func dialFirst(to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *
 	}
 	if cfg.lookQUIC() && l.PeerAnnounced(crypto.CapBack) {
 		if tun, err = cfg.lookFlow(wc, addr, l, 0); err != nil {
+			if wc != nil {
+				_ = wc.Close()
+			}
 			return nil, nil, nil, err
 		}
 	}
@@ -3331,7 +3359,7 @@ func (c *Client) dialServer(idx int, ask *ask) dialed {
 	cfg.ask = ask
 	d := dialed{idx: idx}
 	var under *net.UDPAddr
-	if c.overTCP.Load() || cfg.Transport == "faketcp" {
+	if (cfg.Transport == "auto" && c.overTCP.Load()) || cfg.Transport == "faketcp" {
 		under = c.tcpAddr(server)
 	}
 	cfg = cfg.on(under != nil)
@@ -3372,7 +3400,9 @@ func (c *Client) dialServer(idx int, ask *ask) dialed {
 		d.addr = at
 		c.dialOn(server, placeAt(at))
 	} else {
-		c.overTCP.Store(!d.underTCP) // transport=auto: the other wire's turn
+		if cfg.auto {
+			c.overTCP.Store(!d.underTCP) // transport=auto: the other wire's turn
+		}
 		if next := c.dialFailed(server, d.addr); next.IsValid() {
 			c.cfg.logf("no answer from %v: the next handshake goes to %v", d.addr, next)
 		}
@@ -3801,8 +3831,16 @@ func (c *Client) pumpLocal(ctx context.Context) {
 			if err == errUpTimeout {
 				continue
 			}
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) {
 				return
+			}
+			c.cfg.logf("local read: %v", err)
+			t := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
 			}
 			continue
 		}

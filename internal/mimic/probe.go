@@ -34,6 +34,7 @@ const amplificationFactor = 3
 const (
 	probeIdle     = 30 * time.Second
 	probeMaxFlows = 1024
+	probeMaxPerIP = 16
 	probeMaxHeld  = 64 << 10
 	// probeMaxReadErrors is how many errors in a row a flow's socket may report
 	// before the flow ends.
@@ -118,6 +119,7 @@ type ProbeRelay struct {
 	cfg    ProbeRelayConfig
 	mu     sync.Mutex
 	flows  map[netip.AddrPort]*probeFlow
+	perIP  map[netip.Addr]int
 	closed bool
 	stats  ProbeRelayStats
 	idle   due.Timer
@@ -234,7 +236,7 @@ func NewProbeRelay(cfg ProbeRelayConfig) (*ProbeRelay, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &ProbeRelay{cfg: cfg, flows: make(map[netip.AddrPort]*probeFlow)}, nil
+	return &ProbeRelay{cfg: cfg, flows: make(map[netip.AddrPort]*probeFlow), perIP: make(map[netip.Addr]int)}, nil
 }
 
 // Forward takes a datagram from a prober, at from, that the server did not
@@ -367,7 +369,8 @@ func (r *ProbeRelay) flowLocked(from netip.AddrPort) (*probeFlow, error) {
 	if len(r.flows) >= r.cfg.MaxFlows {
 		r.sweepLocked()
 	}
-	if len(r.flows) >= r.cfg.MaxFlows {
+	ip := from.Addr().Unmap()
+	if len(r.flows) >= r.cfg.MaxFlows || r.perIP[ip] >= probeMaxPerIP {
 		r.stats.Refused++
 		return nil, ErrTooManyProbes
 	}
@@ -377,6 +380,7 @@ func (r *ProbeRelay) flowLocked(from netip.AddrPort) (*probeFlow, error) {
 	}
 	f := &probeFlow{client: from, conn: conn, last: r.cfg.Now()}
 	r.flows[from] = f
+	r.perIP[ip]++
 	r.idle.In(r.cfg.Idle, r.Sweep)
 	r.stats.Flows++
 	go r.read(f)
@@ -401,6 +405,12 @@ func (r *ProbeRelay) sweepLocked() {
 func (r *ProbeRelay) endLocked(addr netip.AddrPort, f *probeFlow) {
 	_ = f.conn.Close()
 	delete(r.flows, addr)
+	ip := addr.Addr().Unmap()
+	if r.perIP[ip] <= 1 {
+		delete(r.perIP, ip)
+	} else {
+		r.perIP[ip]--
+	}
 }
 
 // Sweep ends the idle flows. The relay does it by itself, when the first has

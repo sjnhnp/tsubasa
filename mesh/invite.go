@@ -260,6 +260,7 @@ func (m *Map) tidy(now time.Time) {
 			if w, its := n.by[i.id]; its && n.in && n.cert.By == i.id {
 				c := n.cert
 				c.Can = w.cert.Can & i.cert.Can &^ Invited
+				c.Behind = nil
 				if len(c.At) == 0 {
 					c.At = i.cert.At // where it was found
 				}

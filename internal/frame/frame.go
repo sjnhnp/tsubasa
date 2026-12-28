@@ -199,6 +199,9 @@ func Split(plain []byte) (body, fields []byte, want bool, err error) {
 // Join puts fields behind a frame, in a new slice, and marks its first byte.
 // The frame's own bytes are not written to.
 func Join(body, fields []byte) []byte {
+	if len(fields) > 0xFFFF {
+		panic("frame: fields exceed 65535 bytes")
+	}
 	out := make([]byte, 0, len(body)+len(fields)+2)
 	out = append(out, body...)
 	out = append(out, fields...)
@@ -395,9 +398,12 @@ type Frame struct {
 }
 
 func zeroPad(b []byte, padTo int) []byte {
-	for len(b) < padTo {
-		b = append(b, 0)
+	if len(b) >= padTo {
+		return b
 	}
+	n := len(b)
+	b = slices.Grow(b, padTo-n)[:padTo]
+	clear(b[n:])
 	return b
 }
 

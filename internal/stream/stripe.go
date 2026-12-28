@@ -446,6 +446,10 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must, brie
 	}
 	c.lastMember = p.pn
 	s.sooner = s.sooner || c.sooner
+	if brief && !s.brief {
+		c.briefs = append(c.briefs, s)
+		c.briefStale = true
+	}
 	s.brief, s.beside = s.brief || brief, s.beside || c.beside
 	p.st, p.b, p.own, p.must = s, b, own, must
 	s.members = append(s.members, p)
@@ -563,6 +567,9 @@ func (c *Conn) halve(s *stripe) {
 	}
 	s.uncut, s.block, s.ready, s.repGot = false, nil, nil, 0
 	s.reps, s.repFly, s.rBytes = nil, 0, 0
+	if s.brief {
+		c.briefStale = true
+	}
 }
 
 // stripeClose closes a stripe and, with conf above zero, supplies it ahead
@@ -787,6 +794,9 @@ func (c *Conn) stripeDone(s *stripe) {
 	s.aim, s.poke = 0, 0
 	c.stripeFree(s)
 	s.members, s.reps, s.block, s.ready = nil, nil, nil, nil
+	if s.brief {
+		c.briefStale = true
+	}
 }
 
 // stripeFree lets go of a stripe's packets: it is done with, or its block has
@@ -1129,10 +1139,26 @@ func (c *Conn) recvAdvance(w uint64) {
 	c.store.advance(w, &c.spare)
 	i := 0
 	for i < len(c.sets) && c.sets[i].first < w {
+		c.freeRepairs(c.sets[i])
 		c.sets[i] = nil
 		i++
 	}
-	c.sets = c.sets[i:]
+	if i == len(c.sets) {
+		c.sets = c.sets[:0]
+	} else {
+		c.sets = c.sets[i:]
+	}
+}
+
+// freeRepairs returns a set's held repair buffers to spare.
+func (c *Conn) freeRepairs(set *recvSet) {
+	for i := range set.repairs {
+		if set.repairs[i].coded != nil {
+			c.spare.put(set.repairs[i].coded)
+			set.repairs[i].coded = nil
+		}
+	}
+	set.repairs = nil
 }
 
 // setsBelow forgets the stripes that are whole for having no packet
@@ -1140,7 +1166,7 @@ func (c *Conn) recvAdvance(w uint64) {
 // stripe after it on the same path, so once every number below that is here,
 // it is whole, and the report says so by its next alone.
 func (c *Conn) setsBelow(next uint64) {
-	var after [2]uint32 // the paths by which a later stripe of the kind has begun by next, a bit each
+	var after [2]uint64 // the paths by which a later stripe of the kind has begun by next, a bit each
 	n := sort.Search(len(c.sets), func(i int) bool { return c.sets[i].first > next })
 	w := n
 	for i := n - 1; i >= 0; i-- {
@@ -1154,6 +1180,7 @@ func (c *Conn) setsBelow(next uint64) {
 			c.sets[w] = s
 		} else {
 			c.setFree(s, next-1)
+			c.freeRepairs(s)
 		}
 		if s.next > 0 {
 			after[k] |= 1 << s.path
@@ -1224,7 +1251,8 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 	}
 	set := c.setOf(first, f.brief)
 	if set.uncut && !f.uncut && !f.brief {
-		set.k, set.repairs = 0, nil // the sender codes it in halves from here on (halve)
+		set.k = 0 // the sender codes it in halves from here on (halve)
+		c.freeRepairs(set)
 	}
 	if set.k == 0 {
 		set.span, set.k, set.e, set.uncut = span, k, len(f.data), f.uncut
@@ -1232,7 +1260,12 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 	if set.span != span || set.k != k || len(f.data) != set.e || set.uncut != f.uncut || len(set.repairs) >= 2*k+8 {
 		return
 	}
-	set.repairs = append(set.repairs, recvRepair{f.seed, append([]byte(nil), f.data...)})
+	for _, r := range set.repairs {
+		if r.seed == f.seed {
+			return
+		}
+	}
+	set.repairs = append(set.repairs, recvRepair{f.seed, append(c.spare.get(len(f.data)), f.data...)})
 	c.setTry(set, now)
 }
 
@@ -1335,7 +1368,8 @@ func (c *Conn) setFree(set *recvSet, last uint64) {
 func (c *Conn) setWhole(set *recvSet) {
 	c.setFree(set, set.first+set.span)
 	rebuilt := set.got < set.k
-	set.whole, set.repairs = true, nil
+	set.whole = true
+	c.freeRepairs(set)
 	if !set.brief {
 		c.reportWhole(set.first)
 	} else if rebuilt {

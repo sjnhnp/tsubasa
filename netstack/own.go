@@ -255,6 +255,10 @@ func (e *Engine) ownOf(pkt []byte, goes bool) (*own, header.TCP) {
 		return nil, nil
 	}
 	t := header.TCP(pkt[n:])
+	off := int(t.DataOffset())
+	if off < header.TCPMinimumSize || off > len(t) {
+		return nil, nil
+	}
 	src := netip.AddrPortFrom(netip.AddrFrom4([4]byte(pkt[12:16])), t.SourcePort())
 	dst := netip.AddrPortFrom(netip.AddrFrom4([4]byte(pkt[16:20])), t.DestinationPort())
 	k := ownKey{from: dst, to: src}
@@ -328,7 +332,7 @@ func (f *own) trim() {
 		to = f.wrote
 	}
 	n := int(int32(to - f.sent))
-	for f.sent = to; n > 0; {
+	for f.sent = to; n > 0 && len(f.out) > 0; {
 		if n < len(f.out[0]) {
 			f.out[0] = f.out[0][n:]
 			return
@@ -336,6 +340,9 @@ func (f *own) trim() {
 		n -= len(f.out[0])
 		f.out[0] = nil
 		f.out = f.out[1:]
+	}
+	if len(f.out) == 0 {
+		f.out = nil
 	}
 }
 
