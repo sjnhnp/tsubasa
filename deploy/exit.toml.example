@@ -38,7 +38,8 @@ multi    = true            # more than one client, each with a tun-addr of its o
 # firewall = false
 
 # The clients are kept apart: a packet from one for another's inner address is
-# dropped. To let them reach each other through this machine:
+# dropped. To let them reach each other through this machine (a yamabiko that
+# they are to reach needs let-in = true as well):
 # client-to-client = true
 
 # The speed this machine's port is sold at, if its provider states one: what
@@ -63,7 +64,9 @@ multi    = true            # more than one client, each with a tun-addr of its o
 # out  = "attic"
 
 # Where the server says on this machine what it carries and for whom, and takes
-# changes (docs/how-it-works.md, "Changing clients while the server runs"):
+# changes (docs/how-it-works.md, "Changing clients while the server runs"). It is
+# a file for who may write this one. At "127.0.0.1:PORT" anybody on the machine can
+# ask, and has the clients, their connections and the reload alone:
 # control = "unix:/run/tsubasa-tun.sock"
 
 # The password is read from TSUBASA_PASSWORD in the environment, so that it is

@@ -254,11 +254,8 @@ func Thaw(cfg Config, f *Frozen) (*Conn, []*Stream) {
 	for _, w := range f.Said {
 		c.ctrl = append(c.ctrl, ctrlFrame{w.Type, w.ID, w.Max, w.Off, w.Code})
 	}
-	// All restored entries have the same timestamp, so any order will do.
-	c.goneOrder = make([]uint64, 0, len(f.Gone))
 	for id, high := range f.Gone {
-		c.goneOrder = append(c.goneOrder, id)
-		c.forgotten[id] = goneStream{now, high}
+		c.forget(id, high)
 	}
 	var open []*Stream
 	for i := range f.Streams {

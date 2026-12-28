@@ -12,7 +12,7 @@ last column is where the speed on a bad path comes from
 | the TV and the console at home as well | yamabiko on a Linux machine, with `[gateway]` | `tsubasa-tun` with `-streams` | **streams** |
 | all traffic of a server or a small box, nothing sorted | `tsubasa-tun -mode client` | `tsubasa-tun` | packets |
 | your own machines, each reaching the others | yamabiko with `[mesh]` | the same, or `tsubasa-tun` with `-mesh` | **streams** |
-| clients of one server reaching each other | yamabiko or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
+| clients of one server reaching each other | yamabiko, with `let-in = true` to be reached, or `tsubasa-tun -mode client` | `tsubasa-tun` with `-client-to-client` | packets |
 | one application's UDP: a WireGuard peer, a game | `tsubasa-client` | `tsubasa-server` | packets |
 
 - [Why yamabiko](#why-yamabiko)
@@ -106,6 +106,12 @@ server. Several processes to the same server measure nothing of each other.
 For several servers, put them all into one yamabiko: `nodes`, with a lane for
 whatever should go by a particular one.
 
+**A client with two lines of its own** goes out by the one that its default route names. A server
+that is to be reached by the other has a route there for its address, made before yamabiko starts:
+`ip route add 203.0.113.9 via 192.0.2.1 dev wan2`. yamabiko leaves it as it is, and one for a
+network in `route.direct` too. 313.33 takes them out; with that one a table of its own does it:
+`ip route add default via 192.0.2.1 dev wan2 table 100` and `ip rule add to 203.0.113.9 lookup 100`.
+
 ## Machines that reach each other
 
 **A network of your own machines** has them reach each other wherever they are:
@@ -123,7 +129,9 @@ works](how-it-works.md#a-network-of-ones-own-machines) has the commands.
 addresses, when
 
 - the server runs with `-client-to-client`, and with `-multi` or `-peers`;
-- each has an inner address of its own (`tun-addr`, `-tun-addr`).
+- each has an inner address of its own (`tun-addr`, `-tun-addr`);
+- a yamabiko that is to be reached has `let-in = true`: left out, nothing that begins at
+  the server's side comes in to it, whoever sends it.
 
 One may come over IPv4 and another over IPv6: the inner addresses are the
 same either way, and the server needs both kinds of address.
@@ -214,3 +222,5 @@ With the line there and still slow:
 | `open TUN (needs root …)` | no root, or no `/dev/net/tun` |
 | `this host has no IPv4 default route` | the server runs, and sends nothing on by IPv4 |
 | `-client-to-client lets them through` | one client sent to another, and the server keeps them apart |
+| `nothing that begins there is let in` | another client of the server, or its owner, began a connection to this computer: `let-in = true` in yamabiko's config has it come in |
+| `this is not to be had at an address and port` | a program asks yamabiko or `tsubasa-tun` by `127.0.0.1:PORT` for what only its socket file gives: `curl --unix-socket yamabiko.sock http://localhost/...`, and the file that `-control unix:PATH` names for a server |

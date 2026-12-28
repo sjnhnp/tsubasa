@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/internal/cc"
@@ -776,8 +777,8 @@ func TestDatalessPacketsAreFillers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.sendQ.push(randomBytes(4000))         // as Write leaves it
-	c.queueWindowUpdates(now, []*Stream{s}) // as a turn of the loop begins
+	s.sendQ.push(randomBytes(4000)) // as Write leaves it
+	c.queueWindowUpdates(now)       // as a turn of the loop begins
 	if sent, _ := sendNext(c, now, 1200); !sent {
 		t.Fatal("the data did not go")
 	}
@@ -942,8 +943,71 @@ func TestWhatComesAfterTheCloseIsGivenBack(t *testing.T) {
 	s := c.peerStream(1)
 	_ = s.Close()
 	c.onStreamData(s, 0, make([]byte, 1200), true)
-	if c.queueWindowUpdates(time.Now(), []*Stream{s}); c.connRecvd != 1200 || c.connConsumed != 1200 {
+	if c.queueWindowUpdates(time.Now()); c.connRecvd != 1200 || c.connConsumed != 1200 {
 		t.Errorf("1200 bytes came after the close: %d counted, %d given back", c.connRecvd, c.connConsumed)
+	}
+}
+
+// A stream that is over and read goes at the next turn. It is known for a minute, in the order it
+// went, and for longer among the last 1024; what comes late for it is given back once.
+func TestAStreamThatIsOverGoesAndIsRemembered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newConn(Config{MaxStreams: 3})
+		_, unread, _ := c.peerStream(1), c.peerStream(3), c.peerStream(5)
+		if c.peerStream(7) != nil {
+			t.Fatal("a stream beyond the limit is taken")
+		}
+		turn := func(after time.Duration, open, known int, read uint64) {
+			t.Helper()
+			time.Sleep(after)
+			c.queueWindowUpdates(time.Now())
+			if c.Streams() != open || c.theirs != open || len(c.forgotten) != known || len(c.goneOrder) != known || c.connConsumed != read {
+				t.Fatalf("%d streams, %d the peer's, %d known that are over, %d in their order, %d bytes read; want %d, %d and %d",
+					c.Streams(), c.theirs, len(c.forgotten), len(c.goneOrder), c.connConsumed, open, known, read)
+			}
+		}
+		c.onStreamData(unread, 0, []byte("abc"), true)
+		unread.writeClosed, unread.finSent, unread.finAcked = true, true, true
+		c.onFrames([]frame{{typ: fReset, id: 5}}, time.Now())
+		turn(time.Second, 2, 2, 0) // the refused one and the reset one are over
+		_, _ = unread.Read(make([]byte, 3))
+		turn(0, 1, 3, 3)
+		c.lateData(3, 5)
+		c.lateData(3, 4)
+		for i := range 1023 {
+			c.givenUp(uint64(1001 + 2*i))
+		}
+		turn(time.Minute-time.Second, 1, 1026, 5)
+		turn(time.Nanosecond, 1, 1025, 5) // without the refused one, which went first
+		turn(time.Second, 1, 1024, 5)     // nor the reset one
+		if _, ok := c.forgotten[3]; !ok {
+			t.Fatal("one of the last 1024 is not known any more")
+		}
+	})
+}
+
+// What is still on its way is counted as if each packet were looked at, whichever path it
+// went by and however far each has got.
+func TestWhatIsOnItsWayIsCounted(t *testing.T) {
+	var c Conn
+	ps := make([]*sentPacket, 24)
+	for i := range ps {
+		ps[i] = &sentPacket{pn: uint64(3*i + 1), on: c.laneOf(uint8(i * i % 3))} // a gap after each
+	}
+	for _, c.ways = range [][]uint64{nil, {40, 9, 0}, {0, 73, 40}, {20, 20}} {
+		for n := range len(ps) + 1 {
+			for c.far.settled = range 80 {
+				want := 0
+				for _, p := range ps[:n] {
+					if p.pn >= c.passed(p.on) {
+						want++
+					}
+				}
+				if got := c.flying(ps[:n]); got != want {
+					t.Fatalf("of %d packets, %d settled and the paths at %d, %d are on their way; want %d", n, c.far.settled, c.ways, got, want)
+				}
+			}
+		}
 	}
 }
 

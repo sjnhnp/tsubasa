@@ -56,18 +56,23 @@ var (
 
 // Device is an open Wintun adapter + session. Read/Write carry one IP packet.
 type Device struct {
-	adapter       uintptr
-	session       uintptr
-	readEvent     windows.Handle
-	closeEvent    windows.Handle
-	deadlineEvent windows.Handle
-	name          string
-	deadline      atomic.Int64 // read deadline as unix-nanos, 0 = none
-	closed        atomic.Bool
-	life          sync.RWMutex // keeps session/events alive across Read and Write
-	rmu           sync.Mutex   // serializes receive-ring operations
-	wmu           sync.Mutex   // serializes send-ring operations
+	adapter  uintptr
+	session  uintptr
+	events   [3]windows.Handle // not on Read's stack: the system is given their address as a number, and a stack moves
+	name     string
+	deadline atomic.Int64 // read deadline as unix-nanos, 0 = none
+	closed   atomic.Bool
+	life     sync.RWMutex // keeps session/events alive across Read and Write
+	rmu      sync.Mutex   // serializes receive-ring operations
+	wmu      sync.Mutex   // serializes send-ring operations
 }
+
+// What Read waits for.
+const (
+	hasPacket = iota // the driver's own event
+	isClosed
+	newDeadline
+)
 
 // Ready says what an adapter needs here and does not have.
 func Ready() error {
@@ -128,7 +133,7 @@ func Open(name string) (*Device, error) {
 	}
 	return &Device{
 		adapter: adapter, session: session,
-		readEvent: windows.Handle(rev), closeEvent: closeEvt, deadlineEvent: deadlineEvt, name: name,
+		events: [...]windows.Handle{hasPacket: windows.Handle(rev), isClosed: closeEvt, newDeadline: deadlineEvt}, name: name,
 	}, nil
 }
 
@@ -153,7 +158,7 @@ func (d *Device) Read(p []byte) (int, error) {
 				d.rmu.Unlock()
 				return 0, io.ErrShortBuffer
 			}
-			n := copyFromRing(p, r1, size)
+			n := copy(p, unsafe.Slice((*byte)(unsafe.Add(nil, r1)), size))
 			procReleaseReceivePacket.Call(d.session, r1)
 			d.rmu.Unlock()
 			return n, nil
@@ -163,23 +168,32 @@ func (d *Device) Read(p []byte) (int, error) {
 			return 0, fmt.Errorf("tun: wintun receive: %w", e)
 		}
 		// Ring empty: wait for data, a close, or the deadline.
-		s, err := windows.WaitForMultipleObjects([]windows.Handle{d.readEvent, d.closeEvent, d.deadlineEvent}, false, d.waitMS())
+		s, err := windows.WaitForMultipleObjects(d.events[:], false, d.waitMS())
 		if err != nil {
-			return 0, fmt.Errorf("tun: wait: %w", err)
+			return 0, fmt.Errorf("tun: wait: %w (%s)", err, d.gone())
 		}
 		switch s {
-		case 0: // readEvent: data ready, loop and receive
+		case hasPacket, newDeadline:
 			continue
-		case 1: // closeEvent
+		case isClosed:
 			return 0, os.ErrClosed
-		case 2: // deadline changed; recompute the timeout
-			continue
 		case uint32(windows.WAIT_TIMEOUT):
 			return 0, os.ErrDeadlineExceeded
 		default:
 			return 0, fmt.Errorf("tun: unexpected wait result %#x", s)
 		}
 	}
+}
+
+// gone says which events are none any more. Nobody here closes one while Read waits.
+func (d *Device) gone() string {
+	which := "all are there"
+	for i, h := range d.events {
+		if _, err := windows.WaitForSingleObject(h, 0); err != nil {
+			which = [...]string{"the driver's event", "Close's event", "the deadline's event"}[i] + " is closed"
+		}
+	}
+	return which
 }
 
 // Write sends one IP packet. If the driver's send ring is full the packet is
@@ -206,27 +220,11 @@ func (d *Device) Write(p []byte) (int, error) {
 		}
 		return 0, fmt.Errorf("tun: wintun allocate: %w", e)
 	}
-	copyToRing(r1, p)
+	copy(unsafe.Slice((*byte)(unsafe.Add(nil, r1)), len(p)), p)
 	procSendPacket.Call(d.session, r1)
 	return len(p), nil
 }
 
-func copyFromRing(dst []byte, src uintptr, n uint32) int {
-	if int(n) > len(dst) {
-		n = uint32(len(dst))
-	}
-	if n == 0 {
-		return 0
-	}
-	return copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(src)), n))
-}
-
-func copyToRing(dst uintptr, src []byte) {
-	if len(src) == 0 {
-		return
-	}
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), len(src)), src)
-}
 
 // SetReadDeadline bounds a blocked Read so callers can re-check their context.
 func (d *Device) SetReadDeadline(t time.Time) error {
@@ -240,7 +238,7 @@ func (d *Device) SetReadDeadline(t time.Time) error {
 	} else {
 		d.deadline.Store(t.UnixNano())
 	}
-	if err := windows.SetEvent(d.deadlineEvent); err != nil {
+	if err := windows.SetEvent(d.events[newDeadline]); err != nil {
 		return fmt.Errorf("tun: wake deadline wait: %w", err)
 	}
 	return nil
@@ -251,7 +249,7 @@ func (d *Device) Close() error {
 	if d.closed.Swap(true) {
 		return nil
 	}
-	_ = windows.SetEvent(d.closeEvent) // wake a blocked Read first
+	_ = windows.SetEvent(d.events[isClosed]) // wake a blocked Read first
 	d.life.Lock()
 	defer d.life.Unlock()
 	d.rmu.Lock()
@@ -262,8 +260,8 @@ func (d *Device) Close() error {
 	d.adapter = 0
 	d.wmu.Unlock()
 	d.rmu.Unlock()
-	_ = windows.CloseHandle(d.closeEvent)
-	_ = windows.CloseHandle(d.deadlineEvent)
+	_ = windows.CloseHandle(d.events[isClosed])
+	_ = windows.CloseHandle(d.events[newDeadline])
 	return nil
 }
 
