@@ -46,6 +46,7 @@ const (
 
 	resetDialFailed byte = 1
 	resetNotGiven   byte = 5 // it is for something its opener may not have (asked.go)
+	resetNoAddress  byte = 6 // it was opened by a name, which has none (byname.go)
 )
 
 // streamsWait is how long the stream connection of a client is kept, at either end, with nothing
@@ -523,27 +524,30 @@ func (s *Server) acceptStreams(ctx context.Context, k streamKey, st *serverStrea
 
 func (s *Server) serveStream(ctx context.Context, str *rstream.Stream, user string) {
 	ctx = context.WithValue(ctx, userOf{}, user)
-	out := func(network string) func(context.Context, string) (net.Conn, error) {
+	out := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dial := s.udpDial; dial != nil && network == "udp" {
+			return dial(ctx, addr)
+		}
+		if dial := s.streamDial; dial != nil && network == "tcp" {
+			return dial(ctx, addr)
+		}
 		if x := s.cfg.Mesh; x != nil {
 			if w := x.clients.Load(); w != nil {
-				return func(ctx context.Context, addr string) (net.Conn, error) { return w.dial(ctx, network, addr) }
+				return w.dial(ctx, network, addr)
 			}
 		}
-		return s.dialTarget(network)
+		return s.dialTarget(network)(ctx, addr)
 	}
-	if target, ok := strings.CutPrefix(str.Addr(), udpPrefix); ok {
-		dial := s.udpDial
-		if dial == nil {
-			dial = out("udp")
-		}
-		s.serveDatagrams(ctx, wholeDatagrams{str}, target, user, func(ctx context.Context) (net.Conn, error) { return dial(ctx, target) })
+	target := str.Addr()
+	if to, ok := strings.CutPrefix(target, udpPrefix); ok {
+		s.serveDatagrams(ctx, wholeDatagrams{str}, to, user, func(ctx context.Context) (net.Conn, error) { return out(ctx, "udp", to) })
 		return
 	}
-	dial := s.streamDial
-	if dial == nil {
-		dial = out("tcp")
+	dial := func(ctx context.Context) (net.Conn, error) { return out(ctx, "tcp", target) }
+	if what, ok := strings.CutPrefix(target, namedPrefix); ok {
+		dial = func(ctx context.Context) (net.Conn, error) { return dialNamed(ctx, out, what) }
 	}
-	s.serveTCP(ctx, str, user, func(ctx context.Context) (net.Conn, error) { return dial(ctx, str.Addr()) })
+	s.serveTCP(ctx, str, user, dial)
 }
 
 // serveTCP joins a stream to the connection it was opened for, which dial makes.
@@ -552,8 +556,12 @@ func (s *Server) serveTCP(ctx context.Context, str *rstream.Stream, user string,
 		return
 	}
 	defer s.joined.Done()
-	if conn, ok := s.dialled(ctx, str.Addr(), str.Reset, dial); ok {
-		s.splice(s.openFlow(&flow{user: user, kind: "tcp", to: str.Addr(), str: str, conn: conn}))
+	target := str.Addr()
+	if what, ok := strings.CutPrefix(target, namedPrefix); ok {
+		_, target, _ = strings.Cut(what, "/")
+	}
+	if conn, ok := s.dialled(ctx, target, str.Reset, dial); ok {
+		s.splice(s.openFlow(&flow{user: user, kind: "tcp", to: target, str: str, conn: conn}))
 	}
 }
 
@@ -572,11 +580,14 @@ func (s *Server) dialled(ctx context.Context, target string, reset func(byte), d
 	if n, due := s.streamFails.count(time.Now()); due {
 		s.cfg.logf("%d stream connection(s) failed, the latest to %q: %v", n, target, err)
 	}
-	code := resetDialFailed
-	if errors.Is(err, errNotGiven) {
-		code = resetNotGiven
+	switch {
+	case errors.Is(err, errNotGiven):
+		reset(resetNotGiven)
+	case errors.Is(err, errNoAddress):
+		reset(resetNoAddress)
+	default:
+		reset(resetDialFailed)
 	}
-	reset(code)
 	return nil, false
 }
 

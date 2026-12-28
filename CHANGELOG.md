@@ -13,6 +13,32 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 313.42 — 2026-12-28
+
+It works with any 310, 312 or 313 at the other end. The first point is for two ends of this version.
+
+### Faster
+
+- **A client can have a site's connection opened before it knows the site's address** (`-streams`).
+  It says which resolver it has asked, and for what name; the server asks the same there and connects,
+  while the client's own answer is still on its way: a round trip sooner. The server's own resolver is
+  not asked, IPv6 is not used, and where the name has no address on the internet nothing is connected
+  to. yamabiko does so for each name that it does not know yet, once both are of this version.
+- **A page behind something small goes at once** (streams). What follows a rest goes as fast as the
+  path is known to pass, but not where anything was on its way already: the end of another stream or an
+  answer about a name, 60 bytes and a few milliseconds ahead of it. Then a page of 100 kB took 14 ms
+  behind its first byte where the line needs 6 (200 Mbit/s, 100 ms there and back).
+
+### Fixed
+
+- **What is opened to another node the moment one has joined goes through.** Now and then it
+  was cut off once: what was said on the session that the invitation had made was taken for the node's
+  own.
+- **A server's rules go in again after a firewall that empties its chains is loaded anew**, as OpenWrt's
+  does: its port was shut to new clients, and with `-gateway` nothing was forwarded, until it was started again.
+- **A service on a Linux client is reached from outside while all its traffic goes into the tunnel**
+  (`-routes`): SSH, say. The answers went into the tunnel too, and got nowhere. (It needs nft.)
+
 ## 313.34 — 2026-12-28
 
 A mend of 313.33, for a client that reaches its server by a route made for that. It works with any

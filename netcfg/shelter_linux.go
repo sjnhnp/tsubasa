@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"os/exec"
 	"slices"
-	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/internal/command"
 )
@@ -20,7 +19,7 @@ func Shelter(tun string, own ...netip.Addr) (undo func()) {
 	if len(own) == 0 || validateInterfaceName(tun) != nil {
 		return func() {}
 	}
-	name := "tsubasa_shelter_" + strings.NewReplacer("-", "_", ".", "_").Replace(journalName(tun))
+	name := "tsubasa_shelter_" + nftName(tun)
 	return kept(func(again bool) (undo func()) {
 		var out []byte
 		_, err := exec.LookPath("nft")
