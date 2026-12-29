@@ -303,20 +303,35 @@ func main() {
 	}
 
 	// What is wrong with any of these is said before the server that is to be replaced is gone.
+	if *mode == "client" && relays != nil {
+		if err := cfg.ValidateCarried(); err != nil {
+			anew.Fatalf("tsubasa-tun: -via: %v", err)
+		}
+	}
 	tunSubnet, err := netcfg.TunSubnets(*tunAddr)
 	if err != nil {
 		anew.Fatalf("tsubasa-tun: -tun-addr %q: %v", *tunAddr, err)
+	}
+	if err := netcfg.CheckTunMTU(*tunMTU); err != nil {
+		anew.Fatalf("tsubasa-tun: -tun-mtu: %v", err)
 	}
 	if (*controlAddr != "" || *meshDir != "") && *mode != "server" {
 		anew.Fatalf("tsubasa-tun: -control and -mesh are for -mode server")
 	}
 	var network *mesh.Map
+	var servers []*net.UDPAddr
+	var serverNames []string // as given, for the warnings at start
 	if *mode == "server" {
 		if err := relay.CanListen(*listen); err != nil {
 			anew.Fatalf("tsubasa-tun: -listen: %v", err)
 		}
 		if *carryListen != "" {
 			if err := relay.CanListen(*carryListen); err != nil {
+				anew.Fatalf("tsubasa-tun: -carry-listen: %v", err)
+			}
+			last := cfg
+			last.Carried = &relay.Carried{PSK: chainKey}
+			if err := last.ValidateCarried(); err != nil {
 				anew.Fatalf("tsubasa-tun: -carry-listen: %v", err)
 			}
 		}
@@ -334,6 +349,21 @@ func main() {
 			if network, err = mesh.Dir(*meshDir).Open(time.Now()); err != nil {
 				anew.Fatalf("tsubasa-tun: -mesh: %v", err)
 			}
+		}
+	} else if relays == nil {
+		for _, s := range strings.Split(*server, ",") {
+			if s = strings.TrimSpace(s); s == "" {
+				continue
+			}
+			a, err := net.ResolveUDPAddr("udp", s)
+			if err != nil {
+				anew.Fatalf("tsubasa-tun: resolve server %q: %v", s, err)
+			}
+			servers = append(servers, a)
+			serverNames = append(serverNames, s)
+		}
+		if len(servers) == 0 {
+			anew.Fatalf("tsubasa-tun: -server is required in client mode (or -via, through a chain of relays)")
 		}
 	}
 
@@ -481,31 +511,19 @@ func main() {
 	}
 
 	// client
-	if *server == "" && relays == nil {
-		anew.Fatalf("tsubasa-tun: -server is required in client mode (or -via, through a chain of relays)")
-	}
 	relay.WarnPackets("tsubasa-tun", "tsubasa-tun has none as a client, whatever the server takes", "use yamabiko here, and -streams at the server")
 	cfg.Calibrate = *calibrate
 	cfg.Calib.DiscoverMTU = *pmtu
 	if *report > 0 {
 		cfg.OnReport = func(s string) { fmt.Print(s) }
 	}
-	var servers []*net.UDPAddr
-	for _, s := range strings.Split(*server, ",") {
-		if s = strings.TrimSpace(s); s == "" {
-			continue
-		}
-		a, err := net.ResolveUDPAddr("udp", s)
-		if err != nil {
-			anew.Fatalf("tsubasa-tun: resolve server %q: %v", s, err)
-		}
+	for _, s := range serverNames {
 		if w := relay.ObfsWarning(*obfsOn || *look != "", s); w != "" {
 			log.Printf("tsubasa-tun: %s", w)
 		}
 		if w := relay.PrefixWarning(*transport, *obfsOn, *obfsPrefix, *look, s); w != "" {
 			log.Printf("tsubasa-tun: %s", w)
 		}
-		servers = append(servers, a)
 	}
 	// The adapter's addresses, which a server of several clients is told when
 	// the session is made: it sends this client what is for them from then.

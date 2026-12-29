@@ -1,8 +1,8 @@
 # Fork 补丁台账 (`sjnhnp/tsubasa`)
 
 - **上游仓库**：`https://github.com/AFK-in-RL/tsubasa.git`
-- **基准提交（Base Commit）**：`d2890dc`（`tsubasa 313.42`）
-- **上次合并记录**：2026-12-28 智能合并上游 `1aa908c..d2890dc`（`313.42`；零冲突自动合并，仅更新台账基准）。
+- **基准提交（Base Commit）**：`cd4e0bd`（`tsubasa 313.43`，含 PR #66）
+- **上次合并记录**：2026-12-29 智能合并上游 `d2890dc..cd4e0bd`（`313.43` + PR #66；零冲突自动合并，仅更新台账基准）。
 - **授权提示**：仓库使用 **PolyForm Noncommercial License 1.0.0**；向 `AFK-in-RL/tsubasa` 提 PR 需按 `CONTRIBUTING.md` 同意非商用/商用双授权。
 - **用途**：记录本 fork 相对上游的全部自定义修复与优化，供后续**智能合并上游（rebase / merge）**时逐项判定保留、丢弃或人工融合。
 - **备注**：本次修改按需求未执行本地编译与测试，推送后请在 GitHub Actions CI 或目标 Linux/Windows 环境核验构建与测试结果。

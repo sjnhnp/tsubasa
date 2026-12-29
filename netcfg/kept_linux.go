@@ -25,7 +25,8 @@ import (
 // of that set is called again, with again true. It takes nothing out then that is there: that
 // would be heard as another load, and nothing is passed over while it is at work, for the next one
 // may come just then. A router's firewall, loaded anew whenever the line is, keeps its table and has other rules put
-// into that, all at once: when one of ours has gone so, set is called at once.
+// into that, all at once: when one of ours has gone so, set is called at once, and a second after the
+// last time at the soonest: where somebody takes them out each time that costs next to nothing.
 func kept(set func(again bool) (undo func())) (undo func()) {
 	takeOut := set(false)
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, unix.NETLINK_NETFILTER)
@@ -40,13 +41,14 @@ func kept(set func(again bool) (undo func())) (undo func()) {
 	quiet := time.NewTimer(time.Hour)
 	quiet.Stop()
 	var loading atomic.Bool // since set was last called
-	after := time.Second
+	var last atomic.Int64   // when that was, behind began
+	began, after := time.Now(), time.Second
 	go hearSocket(fd, func(msg []byte) bool {
 		if ofTables(msg) {
 			loading.Store(true)
 			after = time.Second
 		} else if !loading.Load() && ofOurs(msg) {
-			after = 0
+			after = max(0, time.Duration(last.Load())+time.Second-time.Since(began))
 			return true
 		}
 		return loading.Load()
@@ -60,6 +62,7 @@ func kept(set func(again bool) (undo func())) (undo func()) {
 				return
 			case <-quiet.C:
 				loading.Store(false)
+				last.Store(int64(time.Since(began)))
 				takeOut = set(true)
 			}
 		}

@@ -268,8 +268,8 @@ HERE		ip saddr { LANS } meta l4proto { tcp, udp } th dport 53 dnat to DNS
 `)
 }
 
-// lanGatewayRules are the iptables invocations (each with -A or -I: swap in
-// -D to undo) that do the same where there is no nft.
+// lanGatewayRules are the iptables invocations (keepIptables) that do the same
+// where there is no nft.
 func lanGatewayRules(lans []string, tun, wan string, dns netip.Addr, asked bool) [][]string {
 	c := []string{"-m", "comment", "--comment", lanTag}
 	elsewhere := c
@@ -279,13 +279,13 @@ func lanGatewayRules(lans []string, tun, wan string, dns netip.Addr, asked bool)
 	var r [][]string
 	for _, lan := range lans {
 		r = append(r,
-			append([]string{"-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", tun, "-j", "MASQUERADE"}, c...),
-			append([]string{"-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", wan, "-j", "MASQUERADE"}, c...),
-			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, elsewhere...),
-			append([]string{"-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, elsewhere...),
+			append([]string{"-w", "-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", tun, "-j", "MASQUERADE"}, c...),
+			append([]string{"-w", "-t", "nat", "-A", "POSTROUTING", "-s", lan, "-o", wan, "-j", "MASQUERADE"}, c...),
+			append([]string{"-w", "-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, elsewhere...),
+			append([]string{"-w", "-t", "nat", "-A", "PREROUTING", "-s", lan, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dns.String() + ":53"}, elsewhere...),
 		)
 	}
-	r = append(r, append([]string{"-t", "mangle", "-A", "FORWARD", "-o", tun, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"}, c...))
+	r = append(r, append([]string{"-w", "-t", "mangle", "-A", "FORWARD", "-o", tun, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"}, c...))
 	return r
 }
 
@@ -305,12 +305,12 @@ func lanForwarded(lans []string, outs ...string) (list []opening) {
 	return list
 }
 
-// undoRule is an iptables invocation with its -A or -I made a -D.
-func undoRule(r []string) []string {
+// ruleAs is an iptables invocation with its -A or -I made another: -D, or -C.
+func ruleAs(verb string, r []string) []string {
 	d := append([]string(nil), r...)
 	for i := range d {
 		if d[i] == "-A" || d[i] == "-I" {
-			d[i] = "-D"
+			d[i] = verb
 			break
 		}
 	}

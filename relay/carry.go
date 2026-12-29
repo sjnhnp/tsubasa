@@ -373,18 +373,38 @@ func CarriedSizes(hopMaxWire int) (maxWire, mtu int) {
 	return maxWire, maxWire - crypto.Overhead - frame.DataHdr
 }
 
+// lastHop is the server of the chain's last hop. It takes UDP even where
+// the server takes direct clients under TCP headers.
+func (c Config) lastHop() Config {
+	c.PSK, c.Peers, c.Streams, c.Transport, c.Mesh = c.Carried.PSK, nil, false, "udp", nil
+	return c
+}
+
+func (c Config) carriedSession() Config {
+	inner := carriedConfig(c)
+	inner.MaxWire, _ = CarriedSizes(c.MaxWire)
+	return inner
+}
+
+// ValidateCarried checks the session a chain carries and, on a server,
+// the last hop as well. Carried needs its key but not yet its socket.
+func (c Config) ValidateCarried() error {
+	if c.Carried != nil {
+		if err := c.lastHop().Validate(); err != nil {
+			return err
+		}
+	}
+	return c.carriedSession().Validate()
+}
+
 // alsoCarried starts, where cfg says so, the server of chains' last hops, and
 // on the wire of what they carry one more server of the hub.
 func alsoCarried(ctx context.Context, hub *tunHub, cfg Config) {
 	if cfg.Carried == nil || cfg.Carried.Conn == nil {
 		return
 	}
-	hop := cfg
-	hop.PSK, hop.Peers, hop.Streams, hop.Transport, hop.Mesh = cfg.Carried.PSK, nil, false, "udp", nil
-	carrier, wire := NewCarrier(cfg.Carried.Conn, hop)
-	inner := carriedConfig(cfg)
-	inner.MaxWire, _ = CarriedSizes(cfg.MaxWire)
-	srv := newMultiTunServerHub(wire, hub, inner)
+	carrier, wire := NewCarrier(cfg.Carried.Conn, cfg.lastHop())
+	srv := newMultiTunServerHub(wire, hub, cfg.carriedSession())
 	for name, run := range map[string]func(context.Context) error{"the last hop of chains": carrier.Run, "sessions that chains carry": srv.Run} {
 		go func() {
 			if err := run(ctx); err != nil && ctx.Err() == nil {

@@ -13,7 +13,7 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
-## 313.42 — 2026-12-28
+## 313.43 — 2026-12-28
 
 It works with any 310, 312 or 313 at the other end. The first point is for two ends of this version.
 

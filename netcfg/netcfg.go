@@ -10,6 +10,7 @@
 package netcfg
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/netip"
@@ -26,15 +27,6 @@ import (
 func IPRun(args ...string) error {
 	if out, err := command.Run("ip", args...); err != nil {
 		return fmt.Errorf("ip %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-// IptRun runs `iptables <args>`.
-func IptRun(args ...string) error {
-	args = append([]string{"-w"}, args...)
-	if out, err := command.Run("iptables", args...); err != nil {
-		return fmt.Errorf("iptables %s: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -236,19 +228,10 @@ func masquerade(n backNet, shut []uint16, again bool) (undo func(), err error) {
 	first, last = lentPorts(first, last, shut)
 	cmd := map[string]string{"ip": "iptables", "ip6": "ip6tables"}[n.fam]
 	if _, err := exec.LookPath(cmd); err == nil {
-		rules := gatewayMasquerade(n.subnet, n.out, shut, first, last)
-		undo = func() {
-			for _, r := range rules {
-				_, _ = command.Run(cmd, undoRule(r)...)
-			}
+		if undo, err = keepIptables(cmd, gatewayMasquerade(n.subnet, n.out, shut, first, last)...); err != nil {
+			err = fmt.Errorf("netcfg: %s: NAT for %s: %w", cmd, n.subnet, err)
 		}
-		undo() // those that a run that was killed has left
-		for _, r := range rules {
-			if out, err := command.Run(cmd, r...); err != nil {
-				return undo, fmt.Errorf("netcfg: %s: NAT for %s: %v (%s)", cmd, n.subnet, err, strings.TrimSpace(string(out)))
-			}
-		}
-		return undo, nil
+		return undo, err
 	}
 	undo = func() { _, _ = command.Run("nft", "delete", "table", n.fam, gatewayNftTable(n.subnet)) }
 	if _, err := exec.LookPath("nft"); err != nil {
@@ -258,6 +241,30 @@ func masquerade(n backNet, shut []uint16, again bool) (undo func(), err error) {
 		return undo, fmt.Errorf("netcfg: nft: NAT for %s: %v (%s)", n.subnet, err, strings.TrimSpace(string(out)))
 	}
 	return undo, nil
+}
+
+// keepIptables has rules be there, one behind the other, until undo. If all are they stay as they are:
+// one that goes is heard (kept). If not they go in anew, for a run that was killed may have left some.
+func keepIptables(cmd string, rules ...[]string) (undo func(), err error) {
+	run := func(args []string) error {
+		out, err := command.Run(cmd, args...)
+		if err != nil {
+			err = fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return err
+	}
+	undo = func() {
+		for _, r := range rules {
+			_ = run(ruleAs("-D", r))
+		}
+	}
+	if slices.ContainsFunc(rules, func(r []string) bool { return run(ruleAs("-C", r)) != nil }) {
+		undo()
+		for _, r := range rules {
+			err = errors.Join(err, run(r))
+		}
+	}
+	return undo, err
 }
 
 // forward4 has the host forward IPv4, until undo, and says by which interface it goes out; none
@@ -420,18 +427,11 @@ func SetupLANGateway(lans []string, tunName, wan string, dns netip.Addr, asked b
 	undo := kept(func(again bool) func() {
 		takeOut := func() { _, _ = command.Run("nft", "delete", "table", "ip", table) }
 		if said, err := loadTable("ip "+table, lanGatewayTable(table, lans, tunName, wan, dns, asked), again); err != nil {
-			takeOut = func() {
-				for _, r := range slices.Backward(rules) {
-					_ = IptRun(undoRule(r)...)
-				}
-			}
-			takeOut() // those left by a run that was killed
-			for _, r := range rules {
-				if ierr := IptRun(r...); ierr != nil && again {
-					log.Printf("netcfg: %v", ierr)
-				} else if ierr != nil {
-					failed = fmt.Errorf("netcfg: the LAN gateway needs nft (%v %s) or iptables (%v)", err, strings.TrimSpace(string(said)), ierr)
-				}
+			var ierr error
+			if takeOut, ierr = keepIptables("iptables", rules...); ierr != nil && again {
+				log.Printf("netcfg: iptables: %v", ierr)
+			} else if ierr != nil {
+				failed = fmt.Errorf("netcfg: the LAN gateway needs nft (%v %s) or iptables (%v)", err, strings.TrimSpace(string(said)), ierr)
 			}
 		}
 		shut := openFor(wan, tunName, func() {}, lanForwarded(lans, tunName, wan)...)
