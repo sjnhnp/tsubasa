@@ -182,20 +182,19 @@ func (l *Listener) has(fd int, from netip.AddrPort) {
 	}
 	at := addrPort(to)
 	p := l.peers[from]
-	if p == nil && l.early != nil && l.early.from == from {
+	known := p != nil
+	if !known && l.early != nil && l.early.from == from {
 		p, l.early = l.early, nil // the reader has it already
-		l.keep(p)
 	}
 	if p == nil || p.at.Port() != at.Port() || !p.hasNone() {
-		if p != nil {
+		if known {
 			l.drop(p) // the other end uses its port anew
 		}
-		if len(l.peers) >= maxPeers && !l.makeRoom() {
-			unix.Close(fd)
-			return
-		}
-		p = &peer{from: from, at: at, fd: -1}
-		l.keep(p)
+		p, known = &peer{from: from, at: at, fd: -1}, false
+	}
+	if !known && !l.keep(p) {
+		unix.Close(fd)
+		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -209,11 +208,15 @@ func (l *Listener) has(fd int, from netip.AddrPort) {
 	p.waits, p.waitBytes = nil, 0
 }
 
-// keep has a connection be one of those known (l.mu).
-func (l *Listener) keep(p *peer) {
+// keep has a connection be one of those known, if there is room for one more (l.mu).
+func (l *Listener) keep(p *peer) bool {
+	if len(l.peers) >= maxPeers && !l.makeRoom() {
+		return false
+	}
 	p.heard.Store(time.Now().UnixNano())
 	l.peers[p.from] = p
 	l.old.In(doubtAfter, l.sweep)
+	return true
 }
 
 // hasNone says that the system has yet to make it.
@@ -462,13 +465,9 @@ func (l *Listener) Strange(from netip.AddrPort) {
 	if p == nil || from != l.from || l.doubt == nil {
 		return
 	}
-	if p == l.early {
-		l.early = nil
-		l.keep(p)
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.anybodys() {
+	if p.fd >= 0 && p.anybodys() { // of what the system has made no connection there is none to give: once it has, it is in doubt (sweep)
 		if p.know == nil {
 			l.tell(p)
 		}
@@ -698,8 +697,9 @@ func (l *Listener) who(to netip.AddrPort) *peer {
 	defer l.mu.Unlock()
 	p := l.peers[to]
 	if p == nil && l.early != nil && l.early.from == to {
-		p, l.early = l.early, nil
-		l.keep(p)
+		if p, l.early = l.early, nil; !l.keep(p) {
+			return nil
+		}
 	}
 	return p
 }
