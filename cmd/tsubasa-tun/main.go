@@ -36,7 +36,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -44,10 +43,12 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/anew"
 	"github.com/AFK-in-RL/tsubasa/conf"
+	"github.com/AFK-in-RL/tsubasa/memory"
 	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/metrics"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 	"github.com/AFK-in-RL/tsubasa/tun"
 	"github.com/AFK-in-RL/tsubasa/version"
 )
@@ -62,7 +63,7 @@ func main() {
 	}
 	cfgPath := flag.String("config", "", "load settings from a TOML/INI file (keys = flag names; CLI flags override)")
 	mode := flag.String("mode", "", "client | server (required)")
-	listen := flag.String("listen", ":15300", "server: address to listen on. HOST:FIRST-LAST listens on a range of ports (64 at most) as one: a client of this build then tries flows to any of them over UDP and keeps, for each way, the ones that lose least, and makes a new session on one that answers when its port stops answering (fake-TCP too)")
+	listen := flag.String("listen", ":15300", "server: address to listen on. HOST:FIRST-LAST listens on a range of ports, and HOST:443,8443 on those (64 at most), as one: a client of this build then tries flows to any of them over UDP and keeps, for each way, the ones that lose least, and makes a new session on one that answers when its port stops answering (fake-TCP too)")
 	server := flag.String("server", "", "client: tsubasa-tun server address(es), comma-separated for failover")
 	ifname := flag.String("tun", "tsub0", "TUN interface name")
 	tunAddr := flag.String("tun-addr", "", "TUN interface address in CIDR, e.g. 10.9.0.2/24 (required). An IPv6 one may follow a comma, and the tunnel then carries IPv6 too: 10.9.0.2/24,fd09::2/64, a network of the same kind at both ends (run on Linux, FreeBSD and Windows; on macOS the address and routes passed their test on a Mac)")
@@ -83,9 +84,11 @@ func main() {
 	obfsOn := flag.Bool("obfs", false, "client: wrap the wire in PSK-keyed obfuscation (a server older than 312.25 has to be given it too). Server: a server knows which of its clients obfuscate and answers them so, with or without this; kept for command lines that have it")
 	look := flag.String("look", "", "client: how the wire looks to someone watching it: empty, as -obfs says; quic, a session opens as a browser's QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation's place. The handshake's datagrams are 1250 bytes, so the path must carry those. A server older than 312.25 has to be given it too. Server: only what -link prints for its clients; it answers each in whatever look the client has")
 	lookName := flag.String("look-name", "", "client: "+"with -look quic: the name of the site the handshake asks for: one that serves HTTP/3, and that someone here might plausibly ask the server's address for. A server with no -look-site carries strangers there. Empty: one is chosen, and another where a network on the way cuts that one off")
+	serverPorts := flag.String("server-ports", "", "client: go to these UDP ports of the server alone, by commas, and to all of them, whichever -server names: where a network lets a site's name through at some and not at others, 443,8443. The server's host has to let them in; no program may have them there, or -listen names them. Under TCP headers the port is that of -server")
 	lookSite := flag.String("look-site", "", "server: "+"the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients' looks ask for (-look-name, look-name in yamabiko), once one has, at port 443")
 	obfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record's header under TCP headers. The other end reads either")
 	paths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least, streams on all that add something. 1 = one path")
+	renewFlows := flag.Bool("renew-flows", true, "client: when the network ends a flow to the server -- forgets it, or lets it have a few datagrams and then none -- go on by another, in the same session, and keep how far flows get, so that the next asks for a site whose go on. Under a look only. Off, the session is made anew then")
 	reorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn't make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")
 	reorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")
 	reorderDepth := flag.Int("reorder-depth", 0, "how many datagrams ahead of a missing one the receiver holds before giving it up without waiting longer (0 = the default, 256; made a power of two)")
@@ -237,6 +240,12 @@ func main() {
 			anew.Fatalf("tsubasa-tun: -hop: %v", err)
 		}
 		cfg.LookName = *lookName
+		cfg.NoRenew = !*renewFlows
+		if *serverPorts != "" {
+			if cfg.Ports, err = subscribe.ParsePorts(strings.Split(*serverPorts, ",")); err != nil {
+				anew.Fatalf("tsubasa-tun: -server-ports: %v", err)
+			}
+		}
 	} else {
 		cfg.Streams = *streams
 		cfg.Workers = *workers
@@ -385,7 +394,7 @@ func main() {
 	set.Stops(ctx, stop)
 
 	if *mode == "server" {
-		heedMemory()
+		cfg.KernelHolds = heedMemory()
 		if goesOn {
 			socks = held.Listened(socks)
 		}
@@ -393,7 +402,7 @@ func main() {
 			log.Printf("tsubasa-tun: %s", w)
 		}
 		if cfg.ConnWindow == 0 {
-			cfg.ConnWindow = uint64(min(64<<20, debug.SetMemoryLimit(-1)/4))
+			cfg.ConnWindow = uint64(min(64<<20, memory.Limit()/4))
 		}
 		cfg.Users, cfg.Inner = relay.NewUsers(), adapterAddrs(*tunAddr)
 		if _, err := exec.LookPath("nft"); err == nil && *firewall { // without it none leads here, and each would have rules of its own

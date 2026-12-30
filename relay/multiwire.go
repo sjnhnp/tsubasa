@@ -48,6 +48,7 @@ type multiWire struct {
 // pathWire is one wire of a multiWire.
 type pathWire struct {
 	w    wireConn
+	st   *flowState
 	to   *net.UDPAddr  // where it goes, of one that the handshake went out on
 	gone atomic.Bool   // closed on purpose: its reader ends without a word
 	stop chan struct{} // closed when gone is set
@@ -73,7 +74,8 @@ func newMultiWire(first wireConn, more []wireConn) *multiWire {
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
 	}
-	pw := &pathWire{w: first, stop: make(chan struct{})}
+	pw := &pathWire{stop: make(chan struct{})}
+	pw.w, pw.st = parted(first)
 	m.paths[0].Store(pw)
 	m.all = append(m.all, pw)
 	m.noteLooks()
@@ -100,11 +102,40 @@ func (m *multiWire) asks(path uint8) *net.UDPAddr {
 	return nil
 }
 
+// stateOf is the state of the flow of a path, nil if there is none, or none that is kept.
+func (m *multiWire) stateOf(path uint8) *flowState {
+	if pw := m.paths[path].Load(); pw != nil {
+		return pw.st
+	}
+	return nil
+}
+
+// flowsTo is how many paths have a flow to one place whose state is kept, under TCP headers or not.
+func (m *multiWire) flowsTo(to *net.UDPAddr, underTCP bool) (n int) {
+	for path := range m.paths {
+		if f := m.stateOf(uint8(path)); f != nil && placeAt(f.to) == placeAt(to) && (f.config().Transport == "faketcp") == underTCP {
+			n++
+		}
+	}
+	return n
+}
+
+// flowsOf is how many paths have a flow whose state is kept, under TCP headers or not.
+func (m *multiWire) flowsOf(underTCP bool) (n int) {
+	for path := range m.paths {
+		if f := m.stateOf(uint8(path)); f != nil && (f.config().Transport == "faketcp") == underTCP {
+			n++
+		}
+	}
+	return n
+}
+
 // set makes w the wire of a path: of one more path, or in place of the wire
 // the path had, which is read for retiredFor more and then closed. It reports
 // false, and closes w, when the multiWire is closed. asked: see pathWire.to.
 func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
-	pw := &pathWire{w: w, to: asked, stop: make(chan struct{})}
+	pw := &pathWire{to: asked, stop: make(chan struct{})}
+	pw.w, pw.st = parted(w)
 	m.mu.Lock()
 	select {
 	case <-m.closed:
@@ -115,9 +146,9 @@ func (m *multiWire) set(path uint8, w wireConn, asked *net.UDPAddr) bool {
 	}
 	m.all = append(m.all, pw)
 	m.mu.Unlock()
+	m.fan() // before the first is another
 	old := m.paths[path].Swap(pw)
 	m.noteLooks()
-	m.fan()
 	go m.read(path, pw)
 	if old != nil {
 		time.AfterFunc(retiredFor, func() { m.drop(old) })
@@ -155,6 +186,7 @@ func (m *multiWire) drop(pw *pathWire) {
 	if pw.gone.CompareAndSwap(false, true) {
 		close(pw.stop)
 	}
+	pw.st.ends()
 	_ = pw.w.Close()
 	m.mu.Lock()
 	for i, x := range m.all {
@@ -316,6 +348,7 @@ func (m *multiWire) Close() error {
 			if pw.gone.CompareAndSwap(false, true) {
 				close(pw.stop)
 			}
+			pw.st.ends()
 			if cerr := pw.w.Close(); cerr != nil && err == nil {
 				err = cerr
 			}

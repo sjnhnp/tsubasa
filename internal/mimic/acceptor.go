@@ -27,8 +27,8 @@ import (
 type Verdict int
 
 const (
-	// FlightWait: part of a flight whose ClientHello is not whole yet, or one the
-	// Acceptor has no room to gather. Nothing to send.
+	// FlightWait: part of a flight whose ClientHello is not whole yet. Nothing to
+	// send.
 	FlightWait Verdict = iota
 	// FlightAnswered: the flight is a handshake of this build and a session has
 	// come of it. Send Out; Session and Key are the session and its password.
@@ -62,15 +62,70 @@ type Offered struct {
 	Err     error            // why a flight is not ours, or the refusal an answer carries; for a log
 }
 
-// The Acceptor's bounds: flights it gathers at once, datagrams it keeps of one,
+// The Acceptor's bounds: flights it gathers at once, datagrams it keeps of one, and
+// how long each may be (a client's are 1250 bytes, and no browser's are in pieces),
 // how long it remembers a flight, and how soon it sends an answer again.
 const (
-	acceptorMaxFlights = 1024
-	acceptorMaxPerIP   = 16
-	acceptorMaxHeld    = 8
-	acceptorRemember   = 10 * time.Second
-	acceptorResendGap  = 100 * time.Millisecond
+	acceptorMaxFlights  = 1024
+	acceptorMaxPerIP    = 16
+	acceptorMaxHeld     = 8
+	acceptorMaxDatagram = 1500
+	acceptorRemember    = 10 * time.Second
+	acceptorResendGap   = 100 * time.Millisecond
 )
+
+// told is what an acceptor knows of a hello, whichever wire it came by: when it began
+// to come, and once it has been answered, what with and when last.
+type told struct {
+	born   time.Time
+	answer [][]byte
+	sentAt time.Time
+}
+
+func (t *told) known() *told { return t }
+
+// goesBefore says which of two hellos is better forgotten: one that has not been answered,
+// which at worst is half of a stranger's, where one that has been is a client's, who may
+// yet ask again; and of two alike the elder.
+func (t *told) goesBefore(o *told) bool {
+	if (t.answer == nil) != (o.answer == nil) {
+		return t.answer == nil
+	}
+	return t.born.Before(o.born)
+}
+
+// evict has a place for one more hello: where all are taken it forgets those past their
+// time, and if there are none, one victim.
+func evict[K comparable, H interface{ known() *told }](hellos map[K]H, now time.Time) {
+	if len(hellos) < acceptorMaxFlights {
+		return
+	}
+	var victim K
+	var its *told
+	for k, h := range hellos {
+		if t := h.known(); now.Sub(t.born) > acceptorRemember {
+			delete(hellos, k)
+		} else if its == nil || t.goesBefore(its) {
+			victim, its = k, t
+		}
+	}
+	if len(hellos) >= acceptorMaxFlights {
+		delete(hellos, victim)
+	}
+}
+
+// sweep forgets the hellos past their time, and says how long it is until the next is.
+func sweep[K comparable, H interface{ known() *told }](hellos map[K]H, now time.Time) (next time.Duration) {
+	next = acceptorRemember
+	for k, h := range hellos {
+		if left := acceptorRemember - now.Sub(h.known().born); left > 0 {
+			next = min(next, left)
+		} else {
+			delete(hellos, k)
+		}
+	}
+	return next
+}
 
 type flightKey struct {
 	from netip.AddrPort
@@ -79,11 +134,9 @@ type flightKey struct {
 }
 
 type flightState struct {
-	born      time.Time
+	told
 	datagrams [][]byte // while the flight is being gathered
 	amp       amplification
-	answer    [][]byte // once answered
-	sentAt    time.Time
 	answering bool
 	notOurs   bool
 	refused   bool // under a password that is not answered
@@ -156,7 +209,7 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte, only int) Offered {
 			a.mu.Unlock()
 			return Offered{Verdict: FlightWait}
 		}
-		f = &flightState{born: now}
+		f = &flightState{told: told{born: now}}
 		a.flights[key] = f
 		a.old.In(acceptorRemember, a.Sweep)
 	}
@@ -184,14 +237,14 @@ func (a *Acceptor) Offer(from netip.AddrPort, d []byte, only int) Offered {
 		a.mu.Unlock()
 		return Offered{Verdict: FlightWait}
 	}
-	if len(f.datagrams) >= acceptorMaxHeld {
-		// More datagrams than any flight needs, and still no ClientHello: not a
-		// handshake of this build.
+	if len(f.datagrams) >= acceptorMaxHeld || len(d) > acceptorMaxDatagram {
+		// More datagrams than any flight needs, and still no ClientHello, or longer
+		// ones than any path takes whole: not a handshake of this build.
 		f.notOurs = true
 		held := append(f.datagrams, d)
 		f.datagrams = nil
 		a.mu.Unlock()
-		return Offered{Verdict: FlightNotOurs, Held: held, Err: errors.New("mimic: a flight of too many datagrams")}
+		return Offered{Verdict: FlightNotOurs, Held: held, Err: errors.New("mimic: a flight of too many datagrams, or of too long a one")}
 	}
 	f.datagrams = append(f.datagrams, append([]byte(nil), d...))
 	scid := make([]byte, connIDLen)
@@ -325,7 +378,6 @@ func (a *Acceptor) roomLocked(now time.Time, ip netip.Addr) bool {
 	}
 	return false
 }
-
 // Flights is how many flights the Acceptor remembers now.
 func (a *Acceptor) Flights() int {
 	a.mu.Lock()
@@ -339,14 +391,7 @@ func (a *Acceptor) Sweep() {
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	first := acceptorRemember // until the first of those left is
-	for k, f := range a.flights {
-		if left := acceptorRemember - now.Sub(f.born); left > 0 {
-			first = min(first, left)
-		} else {
-			delete(a.flights, k)
-		}
-	}
+	first := sweep(a.flights, now)
 	for id, at := range a.issued {
 		if left := acceptorRemember - now.Sub(at); left > 0 {
 			first = min(first, left)

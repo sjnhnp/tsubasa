@@ -23,6 +23,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -48,8 +49,10 @@ var author = "HKNk6SwX0vML9DSp74X02C5ruMA4mEfsI7WSUrxrSbU="
 const (
 	mostOfList    = 64 << 10
 	mostOfArchive = 256 << 20
-	mostOfTime    = 15 * time.Minute
+	mostOfTime    = time.Hour
 )
+
+var quiet = 20 * time.Second // nothing comes for so long: nothing will
 
 // set is what a program comes in: tsubasa-tun is of tsubasa.
 func set(program string) string {
@@ -70,15 +73,47 @@ func Newer(release, than string) bool {
 	return n(a[1])/10 == n(b[1])/10 && (n(a[1]) > n(b[1]) || n(a[1]) == n(b[1]) && n(a[2]) > n(b[2]))
 }
 
+// ask gives the answer of an address, unless that, or more of its body, is not coming (quiet).
+func ask(ctx context.Context, by http.Client, method, address string) (*http.Response, error) {
+	ctx, end := context.WithCancelCause(ctx)
+	late := time.AfterFunc(quiet, func() { end(fmt.Errorf("nothing has come for %v", quiet)) })
+	defer late.Stop()
+	q, err := http.NewRequestWithContext(ctx, method, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	got, err := by.Do(q)
+	if err != nil {
+		if u := new(url.Error); errors.As(err, &u) { // where this address leads on to is a page long
+			err = u.Err
+		}
+		return nil, fmt.Errorf("%s: %w", address, err)
+	}
+	got.Body = watchdog{got.Body, address, late}
+	return got, nil
+}
+
+// watchdog ends a body that nothing comes of any more (quiet): each read kicks it.
+type watchdog struct {
+	io.ReadCloser
+	from string
+	late *time.Timer
+}
+
+func (c watchdog) Read(p []byte) (n int, err error) {
+	c.late.Reset(quiet)
+	defer c.late.Stop()
+	if n, err = c.ReadCloser.Read(p); err != nil && err != io.EOF {
+		err = fmt.Errorf("%s: %w", c.from, err)
+	}
+	return n, err
+}
+
 // Newest is the number of a program's newest release.
 func Newest(ctx context.Context, program string) (string, error) {
-	c := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	at := from + set(program) + "/releases/latest" // which leads on to that of the release
-	q, err := http.NewRequestWithContext(ctx, http.MethodHead, at, nil)
-	if err != nil {
-		return "", err
-	}
-	got, err := c.Do(q)
+	stays := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	got, err := ask(ctx, stays, http.MethodHead, at)
 	if err != nil {
 		return "", err
 	}
@@ -91,10 +126,6 @@ func Newest(ctx context.Context, program string) (string, error) {
 }
 
 func open(ctx context.Context, address string) (io.ReadCloser, error) {
-	q, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return nil, err
-	}
 	c := http.Client{
 		Transport: http.DefaultClient.Transport,
 		Timeout:   http.DefaultClient.Timeout,
@@ -108,7 +139,7 @@ func open(ctx context.Context, address string) (io.ReadCloser, error) {
 			return nil
 		},
 	}
-	got, err := c.Do(q)
+	got, err := ask(ctx, c, http.MethodGet, address)
 	if err != nil {
 		return nil, err
 	}

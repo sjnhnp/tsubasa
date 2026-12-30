@@ -214,7 +214,7 @@ func buildTLSHello(tmpl *Template, o Opening) (hi *crypto.HybridInitiator, recor
 // the server's passwords: the answer, in as many pieces as have to begin a segment
 // where one is of so much at the most, the session and which password. ErrNotOurs is
 // any other record; ErrRefusedKey a hello under a refused password.
-func (s *Server) answerTLSSegments(record []byte, most, only int, refuse func(key int) bool) (segments [][]byte, sess *crypto.Session, key int, path *crypto.PathJoin, err error) {
+func (s *Server) answerTLSSegments(record []byte, only, most int, refuse func(key int) bool) (segments [][]byte, sess *crypto.Session, key int, path *crypto.PathJoin, err error) {
 	typ, body, rest, ok := cutRecord(record)
 	if !ok || len(rest) != 0 || typ != recHandshake || len(body) < 4 || body[0] != 1 || 4+(int(body[1])<<16|int(body[2])<<8|int(body[3])) != len(body) {
 		return nil, nil, 0, nil, ErrNotOurs
@@ -351,13 +351,11 @@ type SegAcceptor struct {
 }
 
 type segFlight struct {
-	born      time.Time
+	told
 	head      segPart   // what a hello begins with, as far as it is there without a gap
 	others    []segPart // segments that came without one, or behind a gap
 	bytes     int       // total bytes held in head and others
 	answering bool
-	answer    [][]byte
-	sentAt    time.Time
 	hello     []byte // the hello that was answered
 }
 
@@ -376,13 +374,8 @@ func NewSegAcceptor(srv *Server, now func() time.Time) *SegAcceptor {
 }
 
 // Offer takes a segment that is no data packet of a session and says what
-// became of it.
-func (a *SegAcceptor) Offer(from SegFrom, seg []byte) SegOffered {
-	return a.OfferFor(from, seg, -1)
-}
-
-// OfferFor is Offer trying only the password at place only when only >= 0.
-func (a *SegAcceptor) OfferFor(from SegFrom, seg []byte, only int) SegOffered {
+// became of it. With only a hello is tried under that password alone, as an Acceptor's.
+func (a *SegAcceptor) Offer(from SegFrom, seg []byte, only int) SegOffered {
 	now := a.now()
 	a.mu.Lock()
 	f := a.flights[from.Addr]
@@ -395,7 +388,7 @@ func (a *SegAcceptor) OfferFor(from SegFrom, seg []byte, only int) SegOffered {
 			a.mu.Unlock()
 			return SegOffered{Verdict: SegWait}
 		}
-		f = &segFlight{born: now}
+		f = &segFlight{told: told{born: now}}
 		a.flights[from.Addr] = f
 		a.old.In(acceptorRemember, a.Sweep)
 	}
@@ -440,7 +433,7 @@ func (a *SegAcceptor) OfferFor(from SegFrom, seg []byte, only int) SegOffered {
 	f.answering = true
 	a.mu.Unlock()
 
-	segments, sess, key, path, err := a.srv.answerTLSSegments(record, most, only, refuse)
+	segments, sess, key, path, err := a.srv.answerTLSSegments(record, only, most, refuse)
 	name := ""
 	if segments != nil {
 		name = askedName(record[recHeaderLen:])
@@ -518,6 +511,8 @@ func (f *segFlight) gather(at int, seg []byte) (record []byte, ours bool) {
 		return nil, false
 	}
 	switch {
+	case len(seg) > helloMost:
+		return nil, false
 	case isHelloHead(seg):
 		whole := recHeaderLen + int(binary.BigEndian.Uint16(seg[3:]))
 		if len(seg) > whole || whole > helloMost {
@@ -595,16 +590,8 @@ func (a *SegAcceptor) Sweep() {
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	first := acceptorRemember // until the first of those left is
-	for addr, f := range a.flights {
-		if left := acceptorRemember - now.Sub(f.born); left > 0 {
-			first = min(first, left)
-		} else {
-			delete(a.flights, addr)
-		}
-	}
-	if len(a.flights) > 0 {
-		a.old.In(first, a.Sweep)
+	if next := sweep(a.flights, now); len(a.flights) > 0 {
+		a.old.In(next, a.Sweep)
 	}
 }
 
