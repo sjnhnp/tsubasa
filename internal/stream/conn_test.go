@@ -546,3 +546,76 @@ func dump(t *testing.T, name string, c *Conn) {
 		s.mu.Unlock()
 	}
 }
+
+func TestStreamWork(t *testing.T) {
+	c := newConn(Config{Client: true})
+	s, err := c.Open("test:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(unsent, sendable bool) {
+		t.Helper()
+		if u, w := c.hasUnsent(), c.wantSend(); u != unsent || w != sendable {
+			t.Fatalf("hasUnsent, wantSend = %t, %t; want %t, %t", u, w, unsent, sendable)
+		}
+	}
+	check(false, true) // OPEN
+	c.fillStream(s, nil, 1200, nil)
+	check(false, false)
+	c.connPeerMax = 0
+	if _, err := s.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false) // queued but out of credit
+	c.onFrames([]frame{{typ: fMaxData, max: 1024}}, time.Now())
+	check(true, true)
+	c.fillStream(s, nil, 1200, nil)
+	check(false, false)
+	s.CloseWrite()
+	check(false, true) // FIN alone
+	c.fillStream(s, nil, 1200, nil)
+	if c.streamWork.Load() != 0 {
+		t.Fatal("drained stream still counted")
+	}
+}
+
+func BenchmarkIdleStreams(b *testing.B) {
+	c := newConn(Config{})
+	for id := uint64(1); id <= 255; id += 2 {
+		c.streams[id] = newStream(c, id, "", false)
+	}
+	for b.Loop() {
+		if c.hasUnsent() || c.wantSend() {
+			b.Fatal("idle streams have work")
+		}
+	}
+}
+
+func TestStreamSnapshotReplacement(t *testing.T) {
+	c := newConn(Config{})
+	now := time.Now()
+	old := c.peerStream(1)
+	c.queueWindowUpdates(now)
+	c.onFrames([]frame{{typ: fReset, id: old.id}}, now)
+	c.queueWindowUpdates(now) // reap old
+	next := c.peerStream(3)
+	if _, err := next.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	c.queueWindowUpdates(now) // same count as before the removal
+	if len(c.ready) != 1 || c.ready[0] != next || c.backlog != 1 {
+		t.Fatal("replacement stream was missed")
+	}
+}
+
+func BenchmarkWindowPass(b *testing.B) {
+	c := newConn(Config{})
+	for id := uint64(1); id < 256; id += 2 {
+		c.peerStream(id)
+	}
+	now := time.Now()
+	c.queueWindowUpdates(now)
+	for b.Loop() {
+		c.queueWindowUpdates(now)
+	}
+}

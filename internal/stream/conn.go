@@ -36,7 +36,9 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/internal/cc"
+	"github.com/AFK-in-RL/tsubasa/internal/fec"
 	"github.com/AFK-in-RL/tsubasa/internal/near"
+	"github.com/AFK-in-RL/tsubasa/memory"
 )
 
 // Config sets up one end of a connection.
@@ -341,6 +343,7 @@ type Conn struct {
 	all          []*Stream    // queueWindowUpdates' own
 	inHand       uint64       // the packet whose frames are being taken, if it is kept (lend)
 	share        atomic.Int64 // what each stream may hold unsent (Config.SendTotal)
+	streamWork   atomic.Int64 // zero rules out both unsent data and sendable stream frames
 	noRoom       atomic.Bool  // there is no memory (Config.Room)
 	thawed       bool         // it was, and has not heard the far end since
 	sentBytes    uint64       // handed to Send, every kind of packet
@@ -496,7 +499,7 @@ func newConn(cfg Config) *Conn {
 	cfg.defaults()
 	c := &Conn{
 		cfg:         cfg,
-		in:          inbox{ready: make(chan struct{}, 1)},
+		in:          inbox{ready: make(chan struct{}, 1), spare: buffers{most: 256}},
 		wake:        make(chan struct{}, 1),
 		done:        make(chan struct{}),
 		ended:       make(chan struct{}),
@@ -617,6 +620,11 @@ type arrived struct {
 }
 
 func (a *inbox) put(p []byte, path uint8, limit uint64) {
+	if !memory.Skid(len(p)) { // what it reports is taken all the same: that lets go of what was sent
+		if p = p[:len(p)-len(ownPart(p))]; len(p) == 0 {
+			return
+		}
+	}
 	a.mu.Lock()
 	if a.bytes += uint64(len(p)); a.bytes > limit {
 		a.bytes -= uint64(len(p))
@@ -652,6 +660,15 @@ func (a *inbox) take(room []arrived, spare *buffers, want int) []arrived {
 		a.spare.b = append(a.spare.b, spare.pop())
 	}
 	return q
+}
+
+// back takes the buffers of segments that were read.
+func (a *inbox) back(gs []segment) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, g := range gs {
+		g.release(&a.spare)
+	}
 }
 
 // rest lets go of the room for more, if there is nothing in it.
@@ -801,7 +818,7 @@ func (c *Conn) dump(now time.Time) string {
 		c.pn, v.InFlight, v.Window, len(c.unacked), c.listed, v.SRTT, v.MinRTT, c.ptoCount, c.probesDue, c.pingDue, v.Mode, v.Bandwidth,
 		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.arr.settleDue().IsZero(), !c.ackDue.IsZero(), len(c.ctrl), c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
 	fmt.Fprintf(&b, "\nstripes %d not whole, %d being sent repairs, loss %.3f | receiving from %d: %d packets tracked, %d bytes kept, %d stripes known",
-		len(c.stripes), len(c.supply), c.loss.share, c.store.base, len(c.store.slots), c.store.held, len(c.sets))
+		len(c.stripes), len(c.supply), c.loss.share, c.store.base, len(c.store.blocks)*inBlock, c.store.held, len(c.sets))
 	for i, s := range c.stripes {
 		if i >= 6 {
 			fmt.Fprintf(&b, "\n  ...")
@@ -839,6 +856,7 @@ func (c *Conn) Open(addr string) (*Stream, error) {
 	}
 	s := newStream(c, c.nextID, addr, true)
 	c.nextID += 2
+	s.updatePending()
 	c.streams[s.id] = s
 	c.mu.Unlock()
 	c.signal()
@@ -1101,16 +1119,9 @@ func (c *Conn) rest() {
 	c.spare.b, c.spare.least, c.most = nil, 0, 0
 	// The peer says with its next packet up to where all is done with. What is here without
 	// a gap is, but for what a stripe that has not been found whole may still want.
-	w := c.store.base
-	for _, sl := range c.store.slots {
-		if !sl.got || sl.b != nil {
-			break
-		}
-		w++
-	}
-	c.recvAdvance(w)
-	c.store.slots = slices.Clone(c.store.slots)
-	c.store.room = nil
+	c.recvAdvance(c.store.whole())
+	c.store.rest()
+	fec.Rest()
 	c.arr.rest()
 	for _, o := range c.arr.by {
 		if o != nil {
@@ -1267,7 +1278,8 @@ func (c *Conn) lend(n int) *lent {
 		return nil
 	}
 	if sl.lent == nil {
-		sl.lent = &lent{sl.b, 1}
+		sl.lent = &lent{b: sl.b}
+		sl.lent.by.Store(1)
 	}
 	return sl.lent
 }
@@ -1381,6 +1393,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 			if s := c.stream(f.id); s != nil {
 				s.mu.Lock()
 				s.resetRecv = true
+				s.updatePending()
 				s.writeOffLocked()
 				s.mu.Unlock()
 				s.fail(&ResetError{f.code})
@@ -1498,8 +1511,12 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 				sg := s.segs[0]
 				s.segs[0] = segment{}
 				s.segs = s.segs[1:]
-				if e := sg.off + uint64(len(sg.b)); e > s.recvNext {
-					s.deliverLocked(sg.b[s.recvNext-sg.off:])
+				if have := s.recvNext - sg.off; have < uint64(len(sg.b)) {
+					if c.cfg.Room != nil {
+						s.giveLocked(segment{s.recvNext, sg.b[have:], sg.of})
+						continue
+					}
+					s.deliverLocked(sg.b[have:])
 				}
 				sg.release(&c.spare)
 			}
@@ -1817,6 +1834,9 @@ func (c *Conn) hasUnsent() bool {
 	if len(c.dgOut) > 0 {
 		return true
 	}
+	if c.streamWork.Load() == 0 {
+		return false
+	}
 	for _, s := range c.streams {
 		s.mu.Lock()
 		u := !s.resetSent && !s.resetRecv && s.sendNext < s.finOff()
@@ -1846,6 +1866,9 @@ func (c *Conn) wantSend() bool {
 		return true
 	}
 	defer c.mu.Unlock()
+	if c.streamWork.Load() == 0 {
+		return false
+	}
 	left := c.creditLeft()
 	for _, s := range c.streams {
 		s.mu.Lock()
@@ -2362,18 +2385,31 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	}
 	c.ready = c.ready[:0]
 	c.mu.Lock()
-	ss := c.all[:0]
-	for _, s := range c.streams {
-		ss = append(ss, s)
+	// Only reap removes streams and it invalidates the snapshot, so a
+	// change in length catches all additions, including concurrent Open.
+	if len(c.all) != len(c.streams) {
+		c.all = c.all[:0]
+		for _, s := range c.streams {
+			c.all = append(c.all, s)
+		}
 	}
+	ss := c.all
 	c.mu.Unlock()
-	c.all = ss
-	defer clear(ss)
 	var consumed uint64
 	var resets, finished []*Stream
 	var filling int
 	share := int(c.share.Load())
-	for _, s := range ss {
+	// Vary the start so equal-priority streams do not always go in the same order.
+	start := 0
+	if len(ss) > 1 {
+		start = mrand.IntN(len(ss))
+	}
+	for i := range ss {
+		j := start + i
+		if j >= len(ss) {
+			j -= len(ss)
+		}
+		s := ss[j]
 		s.mu.Lock()
 		if s.finished() {
 			finished = append(finished, s)
@@ -2559,6 +2595,7 @@ func (c *Conn) fillBehind(b []byte, maxPacket int, frames []sentFrame) ([]byte, 
 func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.updatePending()
 	if s.resetSent || s.resetRecv || s.wantReset { // a Close behind the Reset would say that this was all
 		return b, frames
 	}
@@ -2623,6 +2660,7 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 	s.mu.Lock()
 	already := s.resetSent
 	s.resetSent = true
+	s.updatePending()
 	s.writeOffLocked()
 	s.mu.Unlock()
 	if !already {
@@ -2635,6 +2673,10 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 func (c *Conn) reap(finished []*Stream) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(finished) > 0 {
+		clear(c.all)
+		c.all = c.all[:0]
+	}
 	for _, s := range finished {
 		s.mu.Lock()
 		c.connConsumedBase += s.consumedTotal()

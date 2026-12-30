@@ -1,8 +1,8 @@
 # Fork 补丁台账 (`sjnhnp/tsubasa`)
 
 - **上游仓库**：`https://github.com/AFK-in-RL/tsubasa.git`
-- **基准提交（Base Commit）**：`a871558`（`tsubasa 313.70`）
-- **上次合并记录**：2026-12-29 智能合并上游 `495f901..a871558`（`313.70`：含 `memory` 池管理、`raw_darwin.go`、`batch_windows.go`、`procmatch` Lua/script/tree 识别、netcfg 增强）。
+- **基准提交（Base Commit）**：`fe8ed51`（`tsubasa 313.71+`，含 PR #77/#83/#89）
+- **上次合并记录**：2026-12-30 智能合并上游 `a871558..fe8ed51`（`313.71` + PR #77/#83/#89：`bytequeue` 分块 `chunk` 池、stream 空转跳过与快照复用、FEC `Along` 引用释放）。
 - **授权提示**：仓库使用 **PolyForm Noncommercial License 1.0.0**；向 `AFK-in-RL/tsubasa` 提 PR 需按 `CONTRIBUTING.md` 同意非商用/商用双授权。
 - **用途**：记录本 fork 相对上游的全部自定义修复与优化，供后续**智能合并上游（rebase / merge）**时逐项判定保留、丢弃或人工融合。
 - **备注**：本次修改按需求未执行本地编译与测试，推送后请在 GitHub Actions CI 或目标 Linux/Windows 环境核验构建与测试结果。
@@ -39,7 +39,7 @@
 | ID | 优先级 | 文件 | 关键符号 | 改动摘要 | 合并上游策略 |
 |---|---|---|---|---|---|
 | `T-BUG-05` | P2 | `internal/stream/stripe.go`, `internal/stream/lane.go` | `stripeAdd`, `halve`, `stripeDone`, `laneGone`, `look` | `beside` 升级为 `brief` 时补入 `c.briefs`；`halve`/`stripeDone`/`laneGone` 补 `c.briefStale = true`；`uneven.fates` 入口 clamp `dl ∈ [0, dn]`；`setsBelow` 位图扩至 `[2]uint64`。 | 上游未修前保留。 |
-| `T-BUG-06` | P2 | `internal/stream/conn.go`, `brief.go`, `datagram.go`, `bytequeue.go` | `onPacketOn`, `twice`, `fill`, `reap`, `briefTimer`, `nextDatagram`, `fillDatagrams`, `discard` | `onPacketOn` 拒绝 `of < c.store.base`（叠加 `c.noRoom && c.ahead`）；`queueWindowUpdates` 快照复用已采纳上游 `313.70` `c.all`（移除重复 `c.snapStreams`）；`bytequeue.discard` 采纳上游 `letGo(c)` 并保留 `orig[:0]`；`twice` 位图扩至 `uint64`；`forgotten` 保持上游 `>1024` 策略并保留 `origGone` 归位/压缩；其余前移消费队列清空重置 `orig[:0]`。 | 保留未合并项；已与上游 `313.70` 融合。 |
+| `T-BUG-06` | P2 | `internal/stream/conn.go`, `brief.go`, `datagram.go`, `bytequeue.go` | `onPacketOn`, `twice`, `fill`, `reap`, `briefTimer`, `nextDatagram`, `fillDatagrams`, `discard` | `onPacketOn` 拒绝 `of < c.store.base`（叠加 `c.noRoom && c.ahead`）；`queueWindowUpdates` 快照复用已采纳上游 `c.all` / PR #89；`bytequeue.discard` 已适配上游 `313.71` `chunk{}` / `c.bytes()` / `q.letGo(c)` 并保留 `orig[:0]`；`twice` 位图扩至 `uint64`；`forgotten` 保持上游 `>1024` 策略并保留 `origGone` 归位/压缩；其余前移消费队列清空重置 `orig[:0]`。 | 保留未合并项；已与上游 `313.71` + PR #89 融合。 |
 | `T-CC-02` | P2 | `internal/cc/view.go`, `internal/cc/rate.go` | `View`, `lossFactor` | `OwnLoss` clamp 到 `[0, 1]`；`lossFactor()` 上限封顶 `20.0`。 | 小改动，上游未合并前保留。 |
 | `T-FEC-01` | P2 | `internal/fec/fec.go` | `sweep`, `retireOld`, `gen`, `Begun`, `Shortfalls` | `d.rebuilt`/`d.order` 清空重置 `orig[:0]`；`d.retiredList` 引入 `retiredHead` 定期压缩；`d.newest` 改为 `int32` wrap-safe 比较。*(注：`along.go` 的 `lengths4` 与栈数组优化已由上游 PR #67/#71 取代并采纳。)* | 小改动，易 rebase。 |
 | `T-ORD-01` | P2 | `internal/reorder/reorder.go`, `sizing/sizing.go`, `internal/frame/frame.go` | `retire`/`skipTo`/`Push`, `Validate`, `zeroPad`/`Join` | `reorder.retire` 仅在移除槽位等于 `b.since` 时重扫环；`sizing.Validate` 补 `p.Win.Lo <= p.Overhead+p.FragHdr+1`；`zeroPad` 改用 `slices.Grow`+`clear`；`Join` 加 `len(fields) > 0xFFFF` panic 保护。 | 小改动，易 rebase。 |
