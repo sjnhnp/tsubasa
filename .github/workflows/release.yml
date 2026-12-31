@@ -331,7 +331,8 @@ jobs:
             exit 1
           fi
           sumfile="sums/SHA256SUMS-${VERSION}"
-          (cd sums && sha256sum -- *.zip *.tar.gz > "SHA256SUMS-${VERSION}")
+          # Binary mode (-b) adds '*' prefix required by internal/update.
+          (cd sums && sha256sum -b -- *.zip *.tar.gz > "SHA256SUMS-${VERSION}")
           cat "$sumfile"
           upload=("$sumfile")
           if [ -n "$UPDATE_SIGNING_KEY" ]; then
@@ -341,6 +342,8 @@ jobs:
             go run ./tools/release/sign -key "$keyfile" "$sumfile"
             rm -f "$keyfile"
             upload+=("${sumfile}.sig")
+          else
+            echo "::warning::UPDATE_SIGNING_KEY secret is not set; skipping .sig upload (in-app -update will reject unsigned releases)."
           fi
           gh release upload "$TAG" "${upload[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 

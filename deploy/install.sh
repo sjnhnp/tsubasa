@@ -100,10 +100,10 @@ curl -fsSL -o "${TMP}/${SUMFILE}" "${BASE_URL}/${SUMFILE}"
 
 echo "Verifying SHA-256..."
 if command -v sha256sum >/dev/null 2>&1; then
-	WANT=$(grep -F " ${ARCHIVE}" "${TMP}/${SUMFILE}" | awk '{print $1}' | head -n 1)
+	WANT=$(awk -v f="${ARCHIVE}" '{n=$2; sub(/^\*/, "", n); if (n == f) {print $1; exit}}' "${TMP}/${SUMFILE}")
 	GOT=$(sha256sum "${TMP}/${ARCHIVE}" | awk '{print $1}')
 elif command -v sha256 >/dev/null 2>&1; then
-	WANT=$(grep -F " ${ARCHIVE}" "${TMP}/${SUMFILE}" | awk '{print $1}' | head -n 1)
+	WANT=$(awk -v f="${ARCHIVE}" '{n=$2; sub(/^\*/, "", n); if (n == f) {print $1; exit}}' "${TMP}/${SUMFILE}")
 	GOT=$(sha256 -q "${TMP}/${ARCHIVE}")
 else
 	echo "install.sh: neither sha256sum nor sha256 found" >&2
