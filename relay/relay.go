@@ -525,7 +525,7 @@ func (c Config) idle() time.Duration {
 	return c.Idle
 }
 
-func (c Config) logf(format string, a ...any) {
+func (c *Config) logf(format string, a ...any) {
 	if c.Logger != nil {
 		c.Logger.Printf(format, a...)
 	}
@@ -533,7 +533,7 @@ func (c Config) logf(format string, a ...any) {
 
 // notef is for what the operator has to be told whether or not they asked
 // for the details: it goes to the standard logger when they did not.
-func (c Config) notef(format string, a ...any) {
+func (c *Config) notef(format string, a ...any) {
 	if c.Logger != nil {
 		c.Logger.Printf(format, a...)
 		return
@@ -1359,7 +1359,9 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, ss *
 				s.reclaim(ss)
 			}
 		case link.EventKnock:
-			s.knockFor(ss, ev.Knock, addr)
+			if !way {
+				s.knockFor(ss, ev.Knock, addr)
+			}
 		case link.EventCarry:
 			ports := s.ports(ss)
 			ss.link.Alone(ev.Alone)
