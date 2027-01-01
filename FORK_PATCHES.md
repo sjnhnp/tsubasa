@@ -1,8 +1,8 @@
 # Fork 补丁台账 (`sjnhnp/tsubasa`)
 
 - **上游仓库**：`https://github.com/AFK-in-RL/tsubasa.git`
-- **基准提交（Base Commit）**：`9d26211`（`tsubasa 314.03`，含 PR #90–#93/#97/#98）
-- **上次合并记录**：2026-12-31 智能合并上游 `727c725..9d26211`（`314.03` 安全修复：防 cloud metadata SSRF、会话内存限额与驱逐、最高 stream 号防崩溃/卡死、mesh 越权修复 + 6 个 stream/link/fec PR）。
+- **基准提交（Base Commit）**：`e06cc89`（`tsubasa 314.67`，含 PR #102）
+- **上次合并记录**：2027-01-01 智能合并上游 `9d26211..e06cc89`（`314.67`：新增 `knock` 反向建连、同 `tun-addr` 自动重地址、mesh 邀请死循环修复 issue #101、`goes:last` 低优先级流、多核/限速器/首屏/QUIC look 性能大幅优化 + PR #102 分片 TLS-look 握手重组）。
 - **授权提示**：仓库使用 **PolyForm Noncommercial License 1.0.0**；向 `AFK-in-RL/tsubasa` 提 PR 需按 `CONTRIBUTING.md` 同意非商用/商用双授权。
 - **用途**：记录本 fork 相对上游的全部自定义修复与优化，供后续**智能合并上游（rebase / merge）**时逐项判定保留、丢弃或人工融合。
 - **备注**：本次修改按需求未执行本地编译与测试，推送后请在 GitHub Actions CI 或目标 Linux/Windows 环境核验构建与测试结果。
@@ -19,7 +19,7 @@
 | `T-SEC-02` | P0 | `internal/mimic/tlsseg.go` | `Server.answerTLSSegments`, `SegAcceptor.Offer`, `roomLocked`, `segFlight.gather` | 采纳上游 `313.90` `Offer(from, seg, only)` 签名与 `told` 结构（`answerTLSSegments` 参数顺序 `record, only, most, refuse`）；保留 `a.mu` 锁外执行密码学试验（`f.answering` 防重入）、`acceptorMaxPerIP = 16`、`roomLocked` 未应答淘汰及 `maxSegFlightBytes = 16 KiB` 上限。 | 合并时重点检查 `a.mu` 锁范围与 `f.answering` 状态机。 |
 | `T-SEC-03` | P0 | `relay/ports.go` | `PortSet.note`, `prune`, `portVia`, `maxSocks` | `portVia.sock` 从 `uint8` 扩为 `uint16`（`maxSocks = 1 << 16`）；为 `p.via` 加 `maxVia = 4096` 上限，未认证条目 TTL 缩短至 `viaTemp = 30s`，满时优先清理过期项与最旧 `!sure` 条目。 | 若上游未对 `PortSet.via` 限容或未扩 `sock` 位宽，必须保留。 |
 | `T-BUG-01` | P0 | `netstack/own.go` | `Engine.ownOf`, `own.trim` | `ownOf` 增加 `off := int(t.DataOffset()); off < header.TCPMinimumSize \|\| off > len(t)` 越界检查，防 `eachSACK` panic；`own.trim` 判空并将排空后的 `f.out` 置 `nil` 释放底层数组。 | 若上游未补 `DataOffset` 检查，必须保留。 |
-| `T-SEC-04` | P0 | `mesh/order.go`, `mesh/invite.go`, `mesh/inside.go` | `Map.settle`, `Map.signs`, `Map.tidy`, `Map.At` | `settle()` 结算邀请证书时清空 `c.Behind = nil`；`tidy()` 对仍由邀请人签名的证书清空 `c.Behind = nil`；`Map.At` 跳过 `n.guest()`；`signs()` 对 `n.cert.Rank + 1` 做 `math.MaxUint32` 溢出防护，`settle()` 加 `rank > 0` 检查。 | 安全关键。上游若已用其他方式限制邀请证书 `Behind`/`Rank`，以更严格版本为准。 |
+| `T-SEC-04` | P0 | `mesh/order.go`, `mesh/invite.go`, `mesh/inside.go` | `Map.settle`, `Map.signs`, `Map.tidy`, `Map.At` | `settle()`（已适配上游 `314.67` 单遍 `first(i *node)` 结构，修复 issue #101）结算邀请证书时清空 `c.Behind = nil`；`tidy()` 对仍由邀请人签名的证书清空 `c.Behind = nil`；`Map.At` 跳过 `n.guest()`；`signs()` 对 `n.cert.Rank + 1` 做 `math.MaxUint32` 溢出防护，`settle()` 加 `rank > 0` 检查。 | 安全关键。上游若已用其他方式限制邀请证书 `Behind`/`Rank`，以更严格版本为准。 |
 | `T-BUG-02` | P0 | `relay/relay.go` | `Client.pumpLocal` | 遇到 `net.ErrClosed`/`os.ErrClosed` 立即退出，其他读取错误记录日志并退避 50ms（监听 `ctx.Done()`），消除 100% CPU 空转。 | 若上游仍直接 `continue`，必须保留。 |
 | `T-BUG-03` | P0 | `netstack/stack.go` | `stackTCP.Cut` | `<-told` 增加 2s 超时保护后再调用 `t.ep.Abort()`，防永久泄漏 goroutine/endpoint。 | 上游未加超时前保留。 |
 
@@ -40,7 +40,7 @@
 |---|---|---|---|---|---|
 | `T-BUG-05` | P2 | `internal/stream/stripe.go`, `internal/stream/lane.go` | `stripeAdd`, `halve`, `stripeDone`, `laneGone`, `look` | `beside` 升级为 `brief` 时补入 `c.briefs`；`halve`/`stripeDone`/`laneGone` 补 `c.briefStale = true`；`uneven.fates` 入口 clamp `dl ∈ [0, dn]`；`setsBelow` 位图扩至 `[2]uint64`。 | 上游未修前保留。 |
 | `T-BUG-06` | P2 | `internal/stream/conn.go`, `brief.go`, `datagram.go`, `bytequeue.go` | `onPacketOn`, `twice`, `fill`, `reap`, `briefTimer`, `nextDatagram`, `fillDatagrams`, `discard` | `onPacketOn` 拒绝 `of < c.store.base`（叠加 `c.noRoom && c.ahead`）；`queueWindowUpdates` 快照复用已采纳上游 `c.all` / PR #89；`bytequeue.discard` 已适配上游 `313.71` `chunk{}` / `c.bytes()` / `q.letGo(c)` 并保留 `orig[:0]`；`twice` 位图扩至 `uint64`；`forgotten` 保持上游 `>1024` 策略并保留 `origGone` 归位/压缩；其余前移消费队列清空重置 `orig[:0]`。 | 保留未合并项；已与上游 `313.71` + PR #89 融合。 |
-| `T-CC-02` | P2 | `internal/cc/view.go`, `internal/cc/rate.go` | `View`, `lossFactor` | `OwnLoss` clamp 到 `[0, 1]`（保留上游 `313.90` `Scarce`/`Left`）；`lossFactor()` 上限封顶 `20.0`。 | 小改动，上游未合并前保留。 |
+| `T-CC-02` | P2 | `internal/cc/view.go`, `internal/cc/rate.go` | `View`, `lossFactor` | `OwnLoss` clamp 到 `[0, 1]`（保留上游 `313.90` `Scarce`/`Left`）；`lossFactor()` 已适配上游 `314.67` `1/(alikeShare*b.bw.in)`（仅在 `b.bw.in <= 0` 时回退 `20.0` 防除零）。 | 小改动，上游未合并前保留。 |
 | `T-FEC-01` | P2 | `internal/fec/fec.go` | `sweep`, `retireOld`, `gen`, `Begun`, `Shortfalls` | `d.rebuilt`/`d.order` 清空重置 `orig[:0]`；`d.retiredList` 引入 `retiredHead` 定期压缩；`d.newest` 改为 `int32` wrap-safe 比较。*(注：`along.go` 的 `lengths4` 与栈数组优化已由上游 PR #67/#71 取代并采纳。)* | 小改动，易 rebase。 |
 | `T-ORD-01` | P2 | `internal/reorder/reorder.go`, `sizing/sizing.go`, `internal/frame/frame.go` | `retire`/`skipTo`/`Push`, `Validate`, `zeroPad`/`Join` | `reorder.retire` 仅在移除槽位等于 `b.since` 时重扫环；`sizing.Validate` 补 `p.Win.Lo <= p.Overhead+p.FragHdr+1`；`zeroPad` 改用 `slices.Grow`+`clear`；`Join` 加 `len(fields) > 0xFFFF` panic 保护。 | 小改动，易 rebase。 |
 | `T-MIM-01` | P2 | `internal/mimic/acceptor.go`, `carrier.go`, `probe.go`, `template.go` | `Acceptor.Offer`, `Server.answer`/`answerFlight`, `SetQUICFlights`, `ProbeRelay`, `Template.build` | `answer` 返回 `name` 消除二次 `ReadClientInitial` 解析；`a.mu` 锁外执行密码学试验（保留上游 `313.90` `told`/`acceptorMaxDatagram = 1500`）；`roomLocked` 增加 `acceptorMaxPerIP = 16`；`SetQUICFlights` 按最大 20B `clientSCID` 校验并在超限时回退默认计划；`ProbeRelay` 保留 `probeMaxPerIP = 16` 并合入上游 `probeMaxDatagram = 2048`；`ExtEarlyData` 限定插入 GREASE 括号内。 | 保留 `Server.Answer` 对外签名兼容。合并时核对 `answerFlight` 返回值数量。 |
